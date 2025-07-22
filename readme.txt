@@ -1,14 +1,14 @@
 === FreedomTranslate WP ===
-Contributors: freedom
-Tags: translate, multilingual, freedomtranslate, libretranslate, localization, language
+Contributors: thefreedom
+Tags: translate, multilingual, libretranslate, localization, language
 Requires at least: 5.0
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 1.4.1
+Stable tag: 1.4.2
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
-Translate your WordPress site on-the-fly using a local LibreTranslate instance or a remote URL translator with API. Includes caching, language detection, and admin settings.
+Translate your WordPress site on-the-fly using LibreTranslate (local or remote) with caching, language detection, and admin options.
 
 == Description ==
 
@@ -55,6 +55,9 @@ The original untranslated text will be shown.
 3. Language dropdown from shortcode `[freedomtranslate_selector]`
 
 == Changelog ==
+= 1.4.2 =
+* Improved placeholder for pre-processing words to not translate
+
 = 1.4.1 =
 * Edit name
 
