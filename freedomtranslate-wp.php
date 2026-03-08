@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate on-the-fly with LibreTranslate (localhost:5000) or remote URL with API + cache and language selection
-Version: 1.4.6
+Version: 1.4.7
 Author: thefreedom
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
@@ -1019,33 +1019,51 @@ add_action( 'freedomtranslate_auto_purge', function() {
     wp_cache_flush();
 });
 
-add_action('wp_footer', function() {
-  $current_service = get_option(FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, 'freedomtranslate_service');
-  if ($current_service === 'googlehash') {
-    ?>
-    <div id="google_translate_element" style="display:none;"></div>
-    <script type="text/javascript">
-      function googleTranslateElementInit() {
-        new google.translate.TranslateElement({pageLanguage: 'en'}, 'google_translate_element');
-      }
-    </script>
-    <script type="text/javascript" src="//translate.google.com/translate_a/element.js?cb=googleTranslateElementInit"></script>
-    <script type="text/javascript">
-      document.addEventListener('DOMContentLoaded', function() {
-        var langSelector = document.querySelector('select[name="freedomtranslate_lang"]');
-        if (!langSelector) return;
+add_action( 'wp_footer', function() {
+    $current_service = get_option( FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, 'freedomtranslate_service' );
 
-        langSelector.addEventListener('change', function(event) {
-          event.preventDefault();
-          var selectedLang = this.value;
+    if ( $current_service === 'googlehash' ) {
+        $user_lang = freedomtranslate_get_user_lang();
+        $site_lang = substr( get_locale(), 0, 2 );
+        ?>
+        <div id="google_translate_element" style="display:none;"></div>
+        <script type="text/javascript">
+            function googleTranslateElementInit() {
+                new google.translate.TranslateElement(
+                    { pageLanguage: '<?php echo esc_js( $site_lang ); ?>' },
+                    'google_translate_element'
+                );
+            }
+        </script>
+        <script type="text/javascript"
+            src="//translate.google.com/translate_a/element.js?cb=googleTranslateElementInit">
+        </script>
+        <script type="text/javascript">
+        document.addEventListener('DOMContentLoaded', function() {
+            var userLang     = '<?php echo esc_js( $user_lang ); ?>';
+            var siteLang     = '<?php echo esc_js( $site_lang ); ?>';
+            var currentHash  = window.location.hash;
 
-          var baseUrl = window.location.href.split('?')[0].split('#')[0];
-          var newUrl = baseUrl + '?freedomtranslate_lang=' + selectedLang + '#googtrans(' + selectedLang + ')';
+            // If user lang differs from site lang and no #googtrans hash is present yet
+            if ( userLang !== siteLang && currentHash.indexOf('googtrans') === -1 ) {
+                // Set the hash and reload the page once to trigger Google Translate
+                // Use sessionStorage to prevent infinite reload loop
+                if ( ! sessionStorage.getItem('ft_google_redirected') ) {
+                    sessionStorage.setItem('ft_google_redirected', '1');
+                    window.location.hash = 'googtrans(' + siteLang + '|' + userLang + ')';
+                    window.location.reload();
+                }
+            }
 
-          window.location.href = newUrl;
+            // If user manually changes language via selector, reset the redirect flag
+            var selector = document.querySelector('select[name="freedomtranslate_lang"]');
+            if ( selector ) {
+                selector.addEventListener('change', function() {
+                    sessionStorage.removeItem('ft_google_redirected');
+                });
+            }
         });
-      });
-    </script>
-    <?php
-  }
+        </script>
+        <?php
+    }
 });
