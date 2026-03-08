@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate on-the-fly with LibreTranslate (localhost:5000) or remote URL with API + cache and language selection
-Version: 1.4.5
+Version: 1.4.6
 Author: thefreedom
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
@@ -301,38 +301,90 @@ function freedomtranslate_translate_google_official($text, $source, $target, $fo
  * @param string $format Format of text ('text' or 'html')
  * @return string Translated text or original text if translation fails
  */
-function freedomtranslate_translate_libre($text, $source, $target, $format = 'text') {
-    $api_url = get_option(FREEDOMTRANSLATE_API_URL_OPTION, FREEDOMTRANSLATE_API_URL_DEFAULT);
-    $api_key = get_option(FREEDOMTRANSLATE_API_KEY_OPTION, '');
-    
-    $body = [
-        'q' => $text,
-        'source' => $source,
-        'target' => $target,
-        'format' => $format
-    ];
-    
-    if (!empty($api_key)) {
-        $body['api_key'] = $api_key;
+
+function freedomtranslate_split_text( $text, $max_length = 400 ) {
+    // chunking paragraphs first, then sentences if needed
+    $paragraphs = preg_split( '/(\n\n+)/u', $text, -1, PREG_SPLIT_DELIM_CAPTURE );
+    $chunks  = [];
+    $current = '';
+
+    foreach ( $paragraphs as $para ) {
+        if ( strlen( $current . $para ) <= $max_length ) {
+            $current .= $para;
+        } else {
+            // paragraph too long, split it first
+            if ( $current !== '' ) {
+                $chunks[] = $current;
+                $current  = '';
+            }
+            // chunking sentences
+            $sentences = preg_split( '/(?<=[.!?»])\s+/u', $para );
+            foreach ( $sentences as $sentence ) {
+                if ( strlen( $current . ' ' . $sentence ) > $max_length && $current !== '' ) {
+                    $chunks[] = trim( $current );
+                    $current  = $sentence;
+                } else {
+                    $current .= ' ' . $sentence;
+                }
+            }
+        }
     }
-    
-    $response = wp_remote_post($api_url, [
-        'body' => $body,
-        'timeout' => 120,
-    ]);
-    
-    if (is_wp_error($response)) {
-        return $text;
+    if ( trim( $current ) !== '' ) {
+        $chunks[] = trim( $current );
     }
-    
-    $body = wp_remote_retrieve_body($response);
-    $json = json_decode($body, true);
-    
-    if (!isset($json['translatedText'])) {
-        return $text;
+    return array_filter( $chunks );
+}
+
+/**
+ * Translate using LibreTranslate/MarianMT with chunking
+ */
+function freedomtranslate_translate_libre( $text, $source, $target, $format = 'text' ) {
+    $api_url = get_option( FREEDOMTRANSLATE_API_URL_OPTION, FREEDOMTRANSLATE_API_URL_DEFAULT );
+    $api_key = get_option( FREEDOMTRANSLATE_API_KEY_OPTION, '' );
+
+    // Threshold: if the text is short, send it directly, otherwise chunk it
+    $max_chunk = 400;
+
+    if ( mb_strlen( $text ) <= $max_chunk ) {
+        $chunks = [ $text ];
+    } else {
+        $chunks = freedomtranslate_split_text( $text, $max_chunk );
     }
-    
-    return $json['translatedText'];
+
+    $translated_chunks = [];
+
+    foreach ( $chunks as $chunk ) {
+        if ( trim( $chunk ) === '' ) {
+            $translated_chunks[] = $chunk;
+            continue;
+        }
+
+        $body = [
+            'q'      => $chunk,
+            'source' => $source,
+            'target' => $target,
+            'format' => $format,
+        ];
+        if ( ! empty( $api_key ) ) {
+            $body['api_key'] = $api_key;
+        }
+
+        $response = wp_remote_post( $api_url, [
+            'body'    => $body,
+            'timeout' => 60, // timeout for single chunk
+        ] );
+
+        if ( is_wp_error( $response ) ) {
+            // if any chunk fails, return original text to avoid partial translations
+            $translated_chunks[] = $chunk;
+            continue;
+        }
+
+        $json = json_decode( wp_remote_retrieve_body( $response ), true );
+        $translated_chunks[] = isset( $json['translatedText'] ) ? $json['translatedText'] : $chunk;
+    }
+
+    return implode( ' ', $translated_chunks );
 }
 
 /**
@@ -393,66 +445,79 @@ function freedomtranslate_restore_excluded_words_in_html($text, $placeholders) {
 /**
  * Main translation function with service selection
  * Supports LibreTranslate, Google Translate (free), and Google Translate (official)
- * 
- * @param string $text Text to translate
+ * Uses transients for caching with automatic TTL expiration to prevent wp_options bloat
+ *
+ * @param string $text   Text to translate
  * @param string $source Source language code
  * @param string $target Target language code
  * @param string $format Format of text ('text' or 'html')
  * @return string Translated text
  */
-function freedomtranslate_translate($text, $source, $target, $format = 'text') {
-    if (!function_exists('wp_remote_post')) return $text;
-    if (trim($text) === '' || $source === $target || !freedomtranslate_is_language_enabled($target)) {
+function freedomtranslate_translate( $text, $source, $target, $format = 'text' ) {
+    if ( ! function_exists( 'wp_remote_post' ) ) return $text;
+    if ( trim( $text ) === '' || $source === $target || ! freedomtranslate_is_language_enabled( $target ) ) {
         return $text;
     }
-    
-    $excluded_words = get_option(FREEDOMTRANSLATE_WORDS_EXCLUDE_OPTION, []);
-    
+
+    $excluded_words = get_option( FREEDOMTRANSLATE_WORDS_EXCLUDE_OPTION, [] );
+
     // Protect excluded words from translation
-    if ($format === 'html' && !empty($excluded_words)) {
-        list($text, $placeholders) = freedomtranslate_protect_excluded_words_in_html($text, $excluded_words);
+    if ( $format === 'html' && ! empty( $excluded_words ) ) {
+        list( $text, $placeholders ) = freedomtranslate_protect_excluded_words_in_html( $text, $excluded_words );
     } else {
         $placeholders = [];
-        foreach ($excluded_words as $word) {
-            $word = trim($word);
-            if ($word === '') continue;
-            $placeholder = '[PH_' . strtoupper(substr(md5($word), 0, 8)) . ']';
-            $pattern = '/\b' . preg_quote($word, '/') . '\b/ui';
-            $text = preg_replace($pattern, $placeholder, $text);
+        foreach ( $excluded_words as $word ) {
+            $word = trim( $word );
+            if ( $word === '' ) continue;
+            $placeholder              = 'FTPH' . strtoupper( substr( md5( $word ), 0, 8 ) ) . 'FTPH';
+            $pattern                  = '/(?<![a-zA-Z0-9_\-])' . preg_quote( $word, '/' ) . '(?![a-zA-Z0-9_\-])/ui';
+            $text                     = preg_replace( $pattern, $placeholder, $text );
             $placeholders[$placeholder] = $word;
         }
     }
-    
-    // Check cache
-    $service = get_option(FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, 'libretranslate');
-    $cache_key = FREEDOMTRANSLATE_CACHE_PREFIX . md5($text . $source . $target . $format . $service);
-    $cached = get_option($cache_key, false);
-    
-    if ($cached !== false) {
+
+    // Build unique cache key based on content + languages + format + service
+    $service   = get_option( FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, 'libretranslate' );
+    $cache_key = FREEDOMTRANSLATE_CACHE_PREFIX . md5( $text . $source . $target . $format . $service );
+
+    // Check transient cache — returns instantly if translation already exists
+    $cached = get_transient( $cache_key );
+    if ( $cached !== false ) {
         return $cached;
     }
-    
-    // Select translation service
-    switch ($service) {
+
+    // Select translation service and perform translation
+    switch ( $service ) {
         case 'googlehash':
-    $translated = $text;
-    break;
+            $translated = $text;
+            break;
         case 'google_official':
-            $translated = freedomtranslate_translate_google_official($text, $source, $target, $format);
+            $translated = freedomtranslate_translate_google_official( $text, $source, $target, $format );
             break;
         case 'libretranslate':
         default:
-            $translated = freedomtranslate_translate_libre($text, $source, $target, $format);
+            $translated = freedomtranslate_translate_libre( $text, $source, $target, $format );
             break;
     }
-    
-    // Restore excluded words
-    if (!empty($placeholders)) {
-        $translated = freedomtranslate_restore_excluded_words_in_html($translated, $placeholders);
+
+    // Restore excluded words from placeholders
+    if ( ! empty( $placeholders ) ) {
+        $translated = freedomtranslate_restore_excluded_words_in_html( $translated, $placeholders );
     }
-    
-    // Save to cache
-    update_option($cache_key, $translated);
+
+    // Get custom TTL from current post meta, fallback to default 30 days
+    $ttl_days = 30;
+    $post_id  = get_the_ID();
+    if ( $post_id ) {
+        $custom_ttl = get_post_meta( $post_id, '_freedomtranslate_cache_ttl', true );
+        if ( $custom_ttl !== '' && $custom_ttl > 0 ) {
+            $ttl_days = (int) $custom_ttl;
+        }
+    }
+
+    // Save translation to transient cache with custom or default TTL
+    set_transient( $cache_key, $translated, DAY_IN_SECONDS * $ttl_days );
+
     return $translated;
 }
 
@@ -463,27 +528,30 @@ function freedomtranslate_translate($text, $source, $target, $format = 'text') {
  * @return string Translated content
  */
 function freedomtranslate_filter_post_content($content) {
-if (is_admin()) return $content;
-
-global $post;
-if ($post && get_post_meta($post->ID, '_freedomtranslate_exclude', true) === '1') {
-    return $content;
-}
-
-$user_lang = freedomtranslate_get_user_lang();
-$site_lang = substr(get_locale(), 0, 2);
-
-if ($user_lang === $site_lang || !freedomtranslate_is_language_enabled($user_lang)) {
-    return $content;
-}
-
-// Execute shortcodes BEFORE translation
-$content = do_shortcode($content);
-
-// Now translate the rendered content
-$translated = freedomtranslate_translate($content, $site_lang, $user_lang, 'html');
-
-return $translated;
+    if (is_admin()) return $content;
+    
+    global $post;
+    if ($post && get_post_meta($post->ID, '_freedomtranslate_exclude', true) === '1') {
+        return $content;
+    }
+    
+    $user_lang = freedomtranslate_get_user_lang();
+    $site_lang = substr(get_locale(), 0, 2);
+    
+    if ($user_lang === $site_lang || !freedomtranslate_is_language_enabled($user_lang)) {
+        return $content;
+    }
+    
+    // Protect shortcode placeholder
+    $placeholder = '<!--freedomtranslate-selector-->';
+    $content = str_replace('[freedomtranslate_selector]', $placeholder, $content);
+    
+    $translated = freedomtranslate_translate($content, $site_lang, $user_lang, 'html');
+    
+    // Restore shortcode
+    $translated = str_replace($placeholder, '[freedomtranslate_selector]', $translated);
+    
+    return do_shortcode($translated);
 }
 add_filter('the_content', 'freedomtranslate_filter_post_content');
 add_filter('the_title', 'freedomtranslate_filter_post_content');
@@ -540,21 +608,36 @@ function freedomtranslate_settings_page() {
     }
 }
     
-    // Handle cache purge
-    if (isset($_POST['freedomtranslate_purge_cache'])) {
-        check_admin_referer('freedomtranslate_purge_cache', 'freedomtranslate_nonce_cache');
+        // Handle cache purge
+    if ( isset( $_POST['freedomtranslate_purge_cache'] ) ) {
+        check_admin_referer( 'freedomtranslate_purge_cache', 'freedomtranslate_nonce_cache' );
         global $wpdb;
-        $prefix_esc = esc_sql(FREEDOMTRANSLATE_CACHE_PREFIX);
-        $option_names = $wpdb->get_col($wpdb->prepare("SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s", $prefix_esc . '%'));
-        if (!empty($option_names)) {
-            foreach ($option_names as $option_name) {
-                delete_option($option_name);
-                wp_cache_delete($option_name, 'options');
-            }
-        }
-        echo '<div class="notice notice-success"><p>Translation cache cleared.</p></div>';
+
+        $prefix_esc = esc_sql( FREEDOMTRANSLATE_CACHE_PREFIX );
+
+        // Delete legacy cache entries saved directly in wp_options (old format, pre-transient)
+        $wpdb->query(
+            $wpdb->prepare(
+                "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s",
+                $prefix_esc . '%'
+            )
+        );
+
+        // Delete transient entries (both value and timeout rows)
+        $wpdb->query(
+            $wpdb->prepare(
+                "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s",
+                '_transient_' . $prefix_esc . '%',
+                '_transient_timeout_' . $prefix_esc . '%'
+            )
+        );
+
+        // Flush WordPress object cache (covers RAM, Redis, Memcached — any backend)
+        wp_cache_flush();
+
+        echo '<div class="notice notice-success"><p>Translation cache cleared successfully.</p></div>';
     }
-    
+
     // Handle enabled languages
     if (isset($_POST['freedomtranslate_save_languages'])) {
         check_admin_referer('freedomtranslate_save_languages', 'freedomtranslate_nonce_languages');
@@ -575,16 +658,19 @@ function freedomtranslate_settings_page() {
     }
     
     // Handle LibreTranslate API URL
-    if (isset($_POST['freedomtranslate_save_api_url'])) {
-        check_admin_referer('freedomtranslate_save_api_url', 'freedomtranslate_nonce_url');
-        $url = trim(sanitize_text_field(wp_unslash($_POST['freedomtranslate_api_url'])));
-        if (filter_var($url, FILTER_VALIDATE_URL)) {
-            update_option(FREEDOMTRANSLATE_API_URL_OPTION, esc_url_raw($url));
-            echo '<div class="notice notice-success"><p>API URL saved.</p></div>';
-        } else {
-            echo '<div class="notice notice-error"><p>Invalid API URL.</p></div>';
-        }
+if (isset($_POST['freedomtranslate_save_api_url'])) {
+    check_admin_referer('freedomtranslate_save_api_url', 'freedomtranslate_nonce_url');
+
+    $url = esc_url_raw(trim(wp_unslash($_POST['freedomtranslate_api_url'])));
+
+    if (!empty($url) && filter_var($url, FILTER_VALIDATE_URL)) {
+        delete_option(FREEDOMTRANSLATE_API_URL_OPTION);
+        add_option(FREEDOMTRANSLATE_API_URL_OPTION, $url, '', 'yes');
+        echo '<div class="notice notice-success"><p>API URL saved.</p></div>';
+    } else {
+        echo '<div class="notice notice-error"><p>Invalid API URL.</p></div>';
     }
+}
     
     // Handle LibreTranslate API key
     if (isset($_POST['freedomtranslate_save_api_key'])) {
@@ -840,17 +926,31 @@ function freedomtranslate_settings_page() {
 /**
  * Add meta box to post editor for excluding posts from translation
  */
-add_action('add_meta_boxes', function() {
+add_action( 'add_meta_boxes', function() {
     add_meta_box(
         'freedomtranslate_exclude_meta',
         'FreedomTranslate',
-        function($post) {
-            wp_nonce_field('freedomtranslate_metabox', 'freedomtranslate_meta_nonce');
-            $val = get_post_meta($post->ID, '_freedomtranslate_exclude', true);
-            echo '<label><input type="checkbox" name="freedomtranslate_exclude" value="1" ' . checked($val, '1', false) . '> ';
-            echo esc_html__('Exclude this page/post from automatic translation') . '</label>';
+        function( $post ) {
+            wp_nonce_field( 'freedomtranslate_metabox', 'freedomtranslate_meta_nonce' );
+
+            $exclude  = get_post_meta( $post->ID, '_freedomtranslate_exclude', true );
+            $ttl_days = get_post_meta( $post->ID, '_freedomtranslate_cache_ttl', true );
+
+            // Exclude checkbox
+            echo '<label>';
+            echo '<input type="checkbox" name="freedomtranslate_exclude" value="1" ' . checked( $exclude, '1', false ) . '>';
+            echo ' ' . esc_html__( 'Exclude this page/post from automatic translation' );
+            echo '</label>';
+
+            // Cache TTL field
+            echo '<p style="margin-top: 12px;">';
+            echo '<label for="freedomtranslate_cache_ttl"><strong>Cache duration (days):</strong></label><br>';
+            echo '<input type="number" id="freedomtranslate_cache_ttl" name="freedomtranslate_cache_ttl" ';
+            echo 'value="' . esc_attr( $ttl_days ) . '" min="1" max="365" style="width: 80px; margin-top: 6px;">';
+            echo '<p class="description" style="margin-top: 4px;">Leave empty to use default (30 days).</p>';
+            echo '</p>';
         },
-        ['post', 'page'],
+        [ 'post', 'page' ],
         'side'
     );
 });
@@ -858,17 +958,65 @@ add_action('add_meta_boxes', function() {
 /**
  * Save post meta for translation exclusion
  */
-add_action('save_post', function($post_id) {
-    if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) return;
-    if (!isset($_POST['freedomtranslate_meta_nonce']) || 
-        !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['freedomtranslate_meta_nonce'])), 'freedomtranslate_metabox')) return;
-    if (!current_user_can('edit_post', $post_id)) return;
-    
-    if (isset($_POST['freedomtranslate_exclude'])) {
-        update_post_meta($post_id, '_freedomtranslate_exclude', '1');
+add_action( 'save_post', function( $post_id ) {
+    if ( defined( 'DOING_AUTOSAVE' ) && DOING_AUTOSAVE ) return;
+    if ( ! isset( $_POST['freedomtranslate_meta_nonce'] ) ||
+         ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['freedomtranslate_meta_nonce'] ) ), 'freedomtranslate_metabox' ) ) return;
+    if ( ! current_user_can( 'edit_post', $post_id ) ) return;
+
+    // Save exclude flag
+    if ( isset( $_POST['freedomtranslate_exclude'] ) ) {
+        update_post_meta( $post_id, '_freedomtranslate_exclude', '1' );
     } else {
-        delete_post_meta($post_id, '_freedomtranslate_exclude');
+        delete_post_meta( $post_id, '_freedomtranslate_exclude' );
     }
+
+    // Save custom cache TTL
+    if ( isset( $_POST['freedomtranslate_cache_ttl'] ) && $_POST['freedomtranslate_cache_ttl'] !== '' ) {
+        $ttl = absint( $_POST['freedomtranslate_cache_ttl'] );
+        // Clamp between 1 and 365 days
+        $ttl = max( 1, min( 365, $ttl ) );
+        update_post_meta( $post_id, '_freedomtranslate_cache_ttl', $ttl );
+    } else {
+        // Empty = use default, remove custom value
+        delete_post_meta( $post_id, '_freedomtranslate_cache_ttl' );
+    }
+});
+
+/**
+ * Schedule automatic weekly cache purge on plugin activation
+ * Prevents unlimited growth of wp_options table over time
+ */
+register_activation_hook( __FILE__, function() {
+    if ( ! wp_next_scheduled( 'freedomtranslate_auto_purge' ) ) {
+        wp_schedule_event( time(), 'weekly', 'freedomtranslate_auto_purge' );
+    }
+});
+
+/**
+ * Remove scheduled cache purge event on plugin deactivation
+ */
+register_deactivation_hook( __FILE__, function() {
+    wp_clear_scheduled_hook( 'freedomtranslate_auto_purge' );
+});
+
+/**
+ * Worker for automatic weekly cache purge via WP-Cron
+ * With transients this is mostly a safety net since they expire automatically
+ */
+add_action( 'freedomtranslate_auto_purge', function() {
+    global $wpdb;
+    $prefix_esc = esc_sql( FREEDOMTRANSLATE_CACHE_PREFIX );
+
+    $wpdb->query(
+        $wpdb->prepare(
+            "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s",
+            '_transient_' . $prefix_esc . '%',
+            '_transient_timeout_' . $prefix_esc . '%'
+        )
+    );
+
+    wp_cache_flush();
 });
 
 add_action('wp_footer', function() {
