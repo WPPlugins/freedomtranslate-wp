@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate on-the-fly with LibreTranslate (localhost:5000) or remote URL with API + cache and language selection
-Version: 1.4.8
+Version: 1.4.9
 Author: thefreedom
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
@@ -1062,6 +1062,13 @@ add_action( 'wp_footer', function() {
     $current_service = get_option( FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, 'freedomtranslate_service' );
 
     if ( $current_service === 'googlehash' ) {
+
+        // Check if the current post/page is excluded from translation
+        $post_id = get_the_ID();
+        if ( $post_id && get_post_meta( $post_id, 'freedomtranslate_exclude', true ) == 1 ) {
+            return;
+        }
+
         $user_lang = freedomtranslate_get_user_lang();
         $site_lang = substr( get_locale(), 0, 2 );
         ?>
