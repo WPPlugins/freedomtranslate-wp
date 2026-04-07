@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate on-the-fly with AI or remote URL with API + custom database cache, auto-prewarm, and static strings manager.
-Version: 1.6.2
+Version: 1.6.3
 Author: thefreedom
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
@@ -639,16 +639,21 @@ add_filter('the_content', function($content) {
 /**
  * AUTO-PREWARM ON SAVE
  */
+/**
+ * AUTO-PREWARM ON SAVE
+ */
 add_action('save_post', function($post_id, $post, $update) {
     if (wp_is_post_revision($post_id) || wp_is_post_autosave($post_id)) return;
     if (get_option(FREEDOMTRANSLATE_PREWARM_OPTION, '0') !== '1') return;
     if (get_post_meta($post_id, '_freedomtranslate_exclude', true) === '1') return;
     if ($post->post_status !== 'publish') return;
 
-    if (!isset($_POST['action']) || $_POST['action'] !== 'editpost') return;
-    if (!isset($_POST['post_title'])) return;
 
-    $content = apply_filters('the_content', $post->post_content);
+    $content = $post->post_content;
+    if (function_exists('do_blocks')) {
+        $content = do_blocks($content);
+    }
+    
     if (empty(trim($content))) return;
 
     $site_lang = substr(get_locale(), 0, 2);
