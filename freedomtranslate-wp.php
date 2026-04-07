@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate on-the-fly with AI or remote URL with API + custom database cache, auto-prewarm, and static strings manager.
-Version: 1.6.3
+Version: 1.6.4
 Author: thefreedom
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
@@ -363,57 +363,6 @@ function freedomtranslate_restore_excluded_words_in_html($text, $placeholders) {
     return $text;
 }
 
-function freedomtranslate_translate_html_by_nodes($html, $source, $target, $api_url, $api_key) {
-    $parts = preg_split('/(<[^>]+>)/s', $html, -1, PREG_SPLIT_DELIM_CAPTURE);
-    if ($parts === false) return $html;
-
-    $skip_depth = 0;
-    $result     = array();
-
-    foreach ($parts as $part) {
-        if (isset($part[0]) && $part[0] === '<') {
-            $result[] = $part;
-            $tag_name = '';
-            if (preg_match('/<\/?([a-zA-Z][a-zA-Z0-9]*)/', $part, $tm)) {
-                $tag_name = strtolower($tm[1]);
-            }
-            if (in_array($tag_name, array('script', 'style', 'ftshortcode'), true)) {
-                if ($part[1] === '/') $skip_depth = max(0, $skip_depth - 1);
-                else $skip_depth++;
-            }
-            continue;
-        }
-
-        if ($skip_depth > 0 || trim($part) === '') {
-            $result[] = $part;
-            continue;
-        }
-
-        preg_match('/^(\s*)/', $part, $lm);
-        preg_match('/(\s*)$/', $part, $tm);
-        $leading  = isset($lm[1]) ? $lm[1] : '';
-        $trailing = isset($tm[1]) ? $tm[1] : '';
-        $trimmed  = trim($part);
-
-        if ($trimmed === '' || !preg_match('/\p{L}/u', $trimmed)) { $result[] = $part; continue; }
-
-        $body = ['q' => $trimmed, 'source' => $source, 'target' => $target, 'format' => 'text'];
-        if (!empty($api_key)) $body['api_key'] = $api_key;
-
-        $response = wp_remote_post($api_url, ['body' => $body, 'timeout' => 900]);
-        if (is_wp_error($response)) { $result[] = $part; continue; }
-
-        $json = json_decode(wp_remote_retrieve_body($response), true);
-        if (isset($json['translatedText'])) {
-            $result[] = $leading . $json['translatedText'] . $trailing;
-        } else {
-            $result[] = $part;
-        }
-    }
-
-    return implode('', $result);
-}
-
 function freedomtranslate_get_ttl_days($post_id = 0) {
     if ($post_id > 0) {
         $post_ttl = get_post_meta($post_id, '_freedomtranslate_cache_ttl', true);
@@ -497,8 +446,8 @@ function freedomtranslate_async_worker($hash_key, $content, $site_lang, $user_la
     $translated_parts = array();
 
     foreach ($chunks as $i => $chunk) {
-        $translated_parts[] = freedomtranslate_translate_html_by_nodes(
-            $chunk, $site_lang, $user_lang, $api_url, $api_key
+        $translated_parts[] = freedomtranslate_translate_libre(
+            $chunk, $site_lang, $user_lang, 'html'
         );
         set_transient(
             'freedomtranslate_progress_' . $hash_key,
