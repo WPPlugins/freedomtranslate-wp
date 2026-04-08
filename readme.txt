@@ -4,7 +4,7 @@ Tags: translate, multilingual, libretranslate, localization, language
 Requires at least: 5.0
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 1.6.5
+Stable tag: 1.6.6
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -56,8 +56,11 @@ The original untranslated text will be shown.
 
 == Changelog ==
 
+= 1.6.6 =
+*Bump version to 1.6.6 and improved translation with concurrency feature (round-robin)
+
 = 1.6.5 =
-Bump version to 1.6.5 and improve translations
+*Bump version to 1.6.5 and improve translations
 
 = 1.6.4 =
 *Bump version to 1.6.4 block translation without divide html

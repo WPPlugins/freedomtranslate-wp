@@ -1,14 +1,11 @@
 <?php
 /*
 Plugin Name: FreedomTranslate WP
-Description: Translate on-the-fly with AI or remote URL with API + custom database cache, auto-prewarm, and static strings manager.
-Version: 1.6.5
+Description: Translate on-the-fly with AI or remote URL with API + custom database cache, and static strings manager.
+Version: 1.6.6
 Author: thefreedom
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
-Plugin URI: https://github.com/OskarCosimo/FreedomTranslate-WP
-Requires at least: 5.0
-Requires PHP: 7.4
 */
 
 defined('ABSPATH') or die('No script kiddies please!');
@@ -26,9 +23,10 @@ define('FREEDOMTRANSLATE_DEFAULT_LANG_OPTION',        'freedomtranslate_default_
 define('FREEDOMTRANSLATE_CACHE_TTL_OPTION',           'freedomtranslate_cache_ttl_global');
 define('FREEDOMTRANSLATE_AUTO_INJECT_OPTION',         'freedomtranslate_auto_inject');
 define('FREEDOMTRANSLATE_LIBRE_MODE_OPTION',          'freedomtranslate_libre_mode');
-define('FREEDOMTRANSLATE_PREWARM_OPTION',             'freedomtranslate_prewarm_on_save');
 define('FREEDOMTRANSLATE_STATIC_STRINGS_OPTION',      'freedomtranslate_static_strings');
 define('FREEDOMTRANSLATE_BOT_SIGNATURES_OPTION',      'freedomtranslate_bot_signatures');
+define('FREEDOMTRANSLATE_MAX_CONCURRENT_OPTION',      'freedomtranslate_max_concurrent_jobs');
+define('FREEDOMTRANSLATE_PREWARM_OPTION',             'freedomtranslate_prewarm_on_save');
 
 // ========================================================================
 // 1. DATABASE SETUP & CUSTOM CACHE ENGINE
@@ -277,9 +275,6 @@ add_shortcode('ft_string', function($atts) {
 // 4. TRANSLATION APIS & HTML PROTECTION
 // ========================================================================
 
-/**
- * GLOBAL SHORTCODE SHIELD: Find and protect any shortcode before translating
- */
 function freedomtranslate_protect_shortcodes($html) {
     $placeholders = [];
     if (preg_match_all('/\[\/?(?:[a-zA-Z0-9_-]+)(?:\s+[^\]]+)?\]/s', $html, $matches)) {
@@ -376,7 +371,7 @@ function freedomtranslate_get_ttl_days($post_id = 0) {
 // 5. ASYNC WORKERS & POST FILTERS
 // ========================================================================
 
-function freedomtranslate_translate($text, $source, $target, $format = 'text', $post_id = 0) {
+function freedomtranslate_translate($text, $source, $target, $format = 'text', $post_id = 0, $custom_hash = '') {
     if (!function_exists('wp_remote_post')) return $text;
     if (trim($text) === '' || $source === $target || !freedomtranslate_is_language_enabled($target)) return $text;
 
@@ -400,8 +395,21 @@ function freedomtranslate_translate($text, $source, $target, $format = 'text', $
     }
 
     $service   = get_option(FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, 'libretranslate');
-    $hash_key  = md5($text . $source . $target . $format . $service);
-    $cached    = ft_get_cache($hash_key);
+    
+    // Hash Fallback System for Sync mode
+    $legacy_hash = md5($text . $source . $target . $format . $service);
+    $active_hash = !empty($custom_hash) ? $custom_hash : $legacy_hash;
+    
+    $cached = ft_get_cache($active_hash);
+    
+    // Fallback
+    if ($cached === false && $active_hash !== $legacy_hash) {
+        $cached = ft_get_cache($legacy_hash);
+        if ($cached !== false) {
+            ft_set_cache($active_hash, $cached, $post_id, $target, DAY_IN_SECONDS * freedomtranslate_get_ttl_days($post_id));
+        }
+    }
+
     if ($cached !== false) return $cached;
 
     switch ($service) {
@@ -420,25 +428,52 @@ function freedomtranslate_translate($text, $source, $target, $format = 'text', $
         $translated = freedomtranslate_restore_shortcodes($translated, $sc_placeholders);
     }
 
-    ft_set_cache($hash_key, $translated, $post_id, $target, DAY_IN_SECONDS * freedomtranslate_get_ttl_days($post_id));
+    ft_set_cache($active_hash, $translated, $post_id, $target, DAY_IN_SECONDS * freedomtranslate_get_ttl_days($post_id));
     return $translated;
 }
 
-function freedomtranslate_async_worker($hash_key, $original_content, $site_lang, $user_lang, $post_id) {
+function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_id) {
+    if (get_transient('ft_kill_switch')) return;
+
     set_time_limit(0);
     ignore_user_abort(true);
+
+    // 1. FIX MENU: Leggiamo il testo ESATTO dal transient, non dal database!
+    $content_to_process = get_transient('ft_source_' . $hash_key);
     
-    // Check if the FINAL translation already exists. Clean up orphaned ghosts and exit.
-    if (ft_get_cache($hash_key) !== false) {
-        delete_transient('freedomtranslate_progress_' . $hash_key);
-        delete_transient('freedomtranslate_pending_' . $hash_key);
-        return;
+    // Fallback di sicurezza se il transient scade
+    if (empty($content_to_process)) {
+        $post = get_post($post_id);
+        if (!$post) {
+            delete_transient('freedomtranslate_pending_' . $hash_key);
+            return;
+        }
+        $content_to_process = (strpos($hash_key, 'the_title') !== false) ? $post->post_title : $post->post_content;
     }
 
-    // Work on a COPY of the content to preserve the exact original for the next Cron job
-    $content_to_process = $original_content;
+    // 2. FIX 6 PROCESSI: Controllo concorrenza con anti-ingorgo
+    $max_concurrent = (int) get_option(FREEDOMTRANSLATE_MAX_CONCURRENT_OPTION, 2);
+    if ($max_concurrent > 0) {
+        $active_jobs = get_option('ft_active_jobs_array', []);
+        if (!is_array($active_jobs)) $active_jobs = [];
+        
+        $now = time();
+        $cleaned_jobs = [];
+        foreach ($active_jobs as $job_hash => $expires_at) {
+            if ($expires_at > $now) $cleaned_jobs[$job_hash] = $expires_at;
+        }
 
-    // 1. Protect Shortcodes and Excluded Words
+        if (!isset($cleaned_jobs[$hash_key]) && count($cleaned_jobs) >= $max_concurrent) {
+            update_option('ft_active_jobs_array', $cleaned_jobs);
+            // Ritardo random (30-60s) così non si svegliano più tutti nello stesso millisecondo
+            wp_schedule_single_event(time() + rand(30, 60), 'freedomtranslate_async_translate', [$hash_key, $site_lang, $user_lang, $post_id]);
+            return;
+        }
+
+        $cleaned_jobs[$hash_key] = $now + 120;
+        update_option('ft_active_jobs_array', $cleaned_jobs);
+    }
+
     list($content_to_process, $sc_placeholders) = freedomtranslate_protect_shortcodes($content_to_process);
     $excluded_words = get_option(FREEDOMTRANSLATE_WORDS_EXCLUDE_OPTION, []);
     $placeholders   = [];
@@ -446,89 +481,72 @@ function freedomtranslate_async_worker($hash_key, $original_content, $site_lang,
         list($content_to_process, $placeholders) = freedomtranslate_protect_excluded_words_in_html($content_to_process, $excluded_words);
     }
 
-    // 2. Split content into manageable chunks
-    $chunks = freedomtranslate_split_html_into_chunks($content_to_process, 3000);
+    $chunks = freedomtranslate_split_html_into_chunks($content_to_process, 1000);
     $total_chunks = count($chunks);
 
-    // 3. Track progress using a transient
     $progress_key = 'freedomtranslate_progress_' . $hash_key;
     $progress_data = get_transient($progress_key);
     $current_index = (is_array($progress_data) && isset($progress_data['done'])) ? (int)$progress_data['done'] : 0;
 
-    // 4. Process ONE CHUNK at a time to avoid server timeouts
     if ($current_index < $total_chunks) {
-        $chunk_to_translate = $chunks[$current_index];
-
-        // Call the AI (LibreTranslate/Flask API)
-        $translated_chunk = freedomtranslate_translate_libre(
-            $chunk_to_translate, $site_lang, $user_lang, 'html'
-        );
-
-        // Save the translated chunk to the custom database table (temporary storage)
+        $translated_chunk = freedomtranslate_translate_libre($chunks[$current_index], $site_lang, $user_lang, 'html');
         $chunk_hash = $hash_key . '_chunk_' . $current_index;
-        // Set a short TTL for these temporary chunks (e.g., 7 days)
         ft_set_cache($chunk_hash, $translated_chunk, $post_id, $user_lang, DAY_IN_SECONDS * 7);
 
-        // Update progress in the transient
         $current_index++;
-        set_transient($progress_key, array(
-            'done' => $current_index, 
-            'total' => $total_chunks,
-            'post_id' => $post_id,
-            'lang' => $user_lang
-        ), 12 * HOUR_IN_SECONDS);
 
-        // If there are more chunks, SCHEDULE the next WP-Cron job immediately
-        // CRITICAL FIX: Pass $original_content to preserve integrity across loops!
-        if ($current_index < $total_chunks) {
-            wp_schedule_single_event(time() + 2, 'freedomtranslate_async_translate', [
-                $hash_key, $original_content, $site_lang, $user_lang, $post_id
-            ]);
-            return; // Exit the function to prevent timeout; the next cron job will pick it up
-        }
+        // 3. FIX N/A: Scriviamo sempre ID e Lang nel contatore!
+        set_transient($progress_key, array(
+            'done'    => $current_index, 
+            'total'   => $total_chunks,
+            'post_id' => $post_id,
+            'lang'    => $user_lang
+        ), 1800);
+
+        wp_schedule_single_event(time() + 1, 'freedomtranslate_async_translate', [$hash_key, $site_lang, $user_lang, $post_id]);
+        return; 
     }
 
-    // 5. ASSEMBLY AND CLEANUP (Only runs after the final chunk is processed)
+    // ASSEMBLAGGIO FINALE
     $translated_parts = array();
     for ($i = 0; $i < $total_chunks; $i++) {
         $c_hash = $hash_key . '_chunk_' . $i;
         $part = ft_get_cache($c_hash);
-        
-        // If a piece is missing (e.g. purged), reset progress and abort to start fresh later.
         if ($part === false) {
             delete_transient($progress_key);
+            delete_transient('ft_lock_' . $post_id . '_' . $user_lang);
             return; 
         }
-        
         $translated_parts[] = $part;
     }
 
-    // Combine all parts into the final translated content
     $translated_final = implode('', $translated_parts);
-
-    // Restore Shortcodes and Excluded Words
     if (!empty($placeholders)) {
         $translated_final = freedomtranslate_restore_excluded_words_in_html($translated_final, $placeholders);
     }
     $translated_final = freedomtranslate_restore_shortcodes($translated_final, $sc_placeholders);
 
-    // Save the complete, final translation to the custom database table
     ft_set_cache($hash_key, $translated_final, $post_id, $user_lang, DAY_IN_SECONDS * freedomtranslate_get_ttl_days($post_id));
     
-    // --- CLEANUP PHASE ---
     global $wpdb;
     $table = $wpdb->prefix . 'freedomtranslate_cache';
-    
-    // Remove all temporary chunks for this specific translation job from the database
     $wpdb->query($wpdb->prepare("DELETE FROM $table WHERE hash_key LIKE %s", $hash_key . '_chunk_%'));
 
-    // Mark the translation as complete and clean up transients
     set_transient('freedomtranslate_ready_' . $hash_key, '1', HOUR_IN_SECONDS);
     delete_transient($progress_key);
     delete_transient('freedomtranslate_pending_' . $hash_key);
+    delete_transient('ft_source_' . $hash_key);
+    delete_transient('ft_lock_' . $post_id . '_' . $user_lang);
+
+    if ($post_id > 0) {
+        if (function_exists('clean_post_cache')) clean_post_cache($post_id);
+        if (function_exists('rocket_clean_post')) rocket_clean_post($post_id);
+        if (function_exists('w3tc_flush_post')) w3tc_flush_post($post_id);
+        do_action('litespeed_purge_post', $post_id);
+    }
 }
 
-function freedomtranslate_split_html_into_chunks($html, $max_chars = 3000) {
+function freedomtranslate_split_html_into_chunks($html, $max_chars = 1000) {
     $blocks  = preg_split(
         '/(?=<(?:p|div|h[1-6]|li|blockquote|pre|table|ul|ol|figure|tr|section|article)[\s>])/i',
         $html, -1, PREG_SPLIT_NO_EMPTY
@@ -552,75 +570,98 @@ function freedomtranslate_ajax_check_ready() {
     $hash_key = isset($_GET['cache_key']) ? sanitize_text_field(wp_unslash($_GET['cache_key'])) : '';
     if (empty($hash_key)) { wp_send_json(array('ready' => false, 'progress' => 0)); return; }
 
-    $ready = get_transient('freedomtranslate_ready_' . $hash_key) !== false;
-    if ($ready) {
+    if (ft_get_cache($hash_key) !== false) {
         wp_send_json(array('ready' => true, 'progress' => 100));
         return;
     }
-
     $progress_data = get_transient('freedomtranslate_progress_' . $hash_key);
-    $percent = 0;
-    if (is_array($progress_data) && !empty($progress_data['total'])) {
-        $percent = (int) round(($progress_data['done'] / $progress_data['total']) * 100);
+    $progress = get_transient('freedomtranslate_progress_' . $hash_key);
+    if (is_array($progress) && $progress['total'] > 0) {
+        $percent = (int) round(($progress['done'] / $progress['total']) * 100);
+        wp_send_json(array('ready' => false, 'progress' => $percent));
+        return;
     }
-    wp_send_json(array('ready' => false, 'progress' => $percent));
+
+    wp_send_json(array('ready' => false, 'progress' => 0));
 }
 add_action('wp_ajax_nopriv_freedomtranslate_check_ready', 'freedomtranslate_ajax_check_ready');
 add_action('wp_ajax_freedomtranslate_check_ready',        'freedomtranslate_ajax_check_ready');
 
-function freedomtranslate_filter_post_content($content) {
+function freedomtranslate_filter_post_content($content, $id = null) {
     if (is_admin()) return $content;
+    if (defined('REST_REQUEST') && REST_REQUEST) return $content;
+    if (function_exists('wp_is_json_request') && wp_is_json_request()) return $content;
+    if (!is_string($content) || trim($content) === '') return $content;
 
     global $post;
-    if ($post && get_post_meta($post->ID, '_freedomtranslate_exclude', true) === '1') return $content;
+    $current_obj_id = ($id !== null && is_numeric($id)) ? (int)$id : (isset($post->ID) ? $post->ID : 0);
 
-    if ($post) {
-        $skip_types = apply_filters('freedomtranslate_skip_post_types',
-            array('shop_order', 'shop_coupon', 'shop_webhook', 'wc_order', 'wc_product_tab')
-        );
-        if (in_array($post->post_type, $skip_types, true)) return $content;
+    // Blocca traduzione di massa nel feed della home
+    if (is_main_query() && is_home() && $current_obj_id === get_the_ID()) {
+         return $content;
     }
 
+    $post_obj = get_post($current_obj_id);
+    $post_modified = ($post_obj) ? $post_obj->post_modified : '';
+    
     $user_lang = freedomtranslate_get_user_lang();
     $site_lang = substr(get_locale(), 0, 2);
     if ($user_lang === $site_lang || !freedomtranslate_is_language_enabled($user_lang)) return $content;
 
-    $service    = get_option(FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, 'libretranslate');
-    $libre_mode = get_option(FREEDOMTRANSLATE_LIBRE_MODE_OPTION, 'async');
-    $post_id    = $post ? $post->ID : 0;
+    $service = get_option(FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, 'libretranslate');
+    $filter_name = current_filter();
+    $active_hash = md5("post_{$current_obj_id}_{$filter_name}_{$site_lang}_{$user_lang}_{$service}_" . md5($content));
 
-    $hash_key = md5($content . $site_lang . $user_lang . 'html' . $service);
-
-    if ($service === 'libretranslate' && $libre_mode === 'async') {
-        $cached = ft_get_cache($hash_key);
-
+    if (get_option(FREEDOMTRANSLATE_LIBRE_MODE_OPTION) === 'async' && $service === 'libretranslate') {
+        $cached = ft_get_cache($active_hash);
         if ($cached !== false) return do_shortcode($cached);
+        if (freedomtranslate_is_bot()) return $content;
 
-        if (freedomtranslate_is_bot()) {
-            return $content; 
-        }
-
-        $pending_key = 'freedomtranslate_pending_' . $hash_key;
+        $pending_key = 'freedomtranslate_pending_' . $active_hash;
         if (!get_transient($pending_key)) {
             set_transient($pending_key, '1', 30 * MINUTE_IN_SECONDS);
+            
+            // FIX MENU: Salviamo il testo in memoria prima di lanciare il cron
+            set_transient('ft_source_' . $active_hash, $content, 2 * HOUR_IN_SECONDS);
+            
             wp_schedule_single_event(time(), 'freedomtranslate_async_translate', [
-                $hash_key, $content, $site_lang, $user_lang, $post_id,
+                $active_hash, $site_lang, $user_lang, $current_obj_id
             ]);
         }
 
         global $freedomtranslate_active_hash_key;
-        $freedomtranslate_active_hash_key = $hash_key;
-        add_action('wp_footer', function() use ($hash_key) {
-            freedomtranslate_async_banner_script($hash_key);
+        $freedomtranslate_active_hash_key = $active_hash;
+        add_action('wp_footer', function() use ($active_hash) {
+            freedomtranslate_async_banner_script($active_hash);
         });
         return $content;
     }
-
-    $translated = freedomtranslate_translate($content, $site_lang, $user_lang, 'html', $post_id);
-    return do_shortcode($translated);
+    return freedomtranslate_translate($content, $site_lang, $user_lang, 'html', $current_obj_id, $active_hash);
 }
-add_filter('the_content', 'freedomtranslate_filter_post_content');
-add_filter('the_title',   'freedomtranslate_filter_post_content');
+
+// HOOK
+add_filter('the_content', 'freedomtranslate_filter_post_content', 10, 1);
+add_filter('the_title',   'freedomtranslate_filter_post_content', 10, 2);
+add_filter('the_excerpt', 'freedomtranslate_filter_post_content', 10, 2);
+
+add_filter('the_content', function($content) {
+    if (is_admin() || !is_string($content)) return $content;
+    $auto_inject = get_option(FREEDOMTRANSLATE_AUTO_INJECT_OPTION, array());
+    if (empty($auto_inject)) return $content;
+    $post_type = get_post_type();
+    $should_inject = (in_array('page', $auto_inject, true) && $post_type === 'page')
+                  || (in_array('post', $auto_inject, true) && $post_type === 'post');
+    if (!$should_inject) return $content;
+    return '[freedomtranslate_selector]' . $content;
+}, 9);
+
+add_filter('the_content', function($content) {
+    if (is_admin() || !is_string($content)) return $content;
+    $post_id = get_the_ID();
+    if (!$post_id) return $content;
+    if (get_post_meta($post_id, '_freedomtranslate_inject_selector', true) !== '1') return $content;
+    return '[freedomtranslate_selector]' . $content;
+}, 9);
 
 add_filter('the_content', function($content) {
     if (is_admin()) return $content;
@@ -640,68 +681,6 @@ add_filter('the_content', function($content) {
     if (get_post_meta($post_id, '_freedomtranslate_inject_selector', true) !== '1') return $content;
     return '[freedomtranslate_selector]' . $content;
 }, 9);
-
-/**
- * AUTO-PREWARM ON SAVE
- */
-add_action('save_post', function($post_id, $post, $update) {
-    if (wp_is_post_revision($post_id) || wp_is_post_autosave($post_id)) return;
-    if (get_option(FREEDOMTRANSLATE_PREWARM_OPTION, '0') !== '1') return;
-    if (get_post_meta($post_id, '_freedomtranslate_exclude', true) === '1') return;
-    if ($post->post_status !== 'publish') return;
-
-
-    $content = $post->post_content;
-    if (function_exists('do_blocks')) {
-        $content = do_blocks($content);
-    }
-    
-    if (empty(trim($content))) return;
-
-    $site_lang = substr(get_locale(), 0, 2);
-    $enabled_langs = get_option(FREEDOMTRANSLATE_LANGUAGES_OPTION, []);
-    $service = get_option(FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, 'libretranslate');
-    
-    if ($service !== 'libretranslate') return;
-
-    $delay_counter = 0;
-    foreach ($enabled_langs as $lang) {
-        if ($lang === $site_lang) continue;
-        
-        $hash_key = md5($content . $site_lang . $lang . 'html' . $service);
-        $pending_key = 'freedomtranslate_pending_' . $hash_key;
-        
-        if (ft_get_cache($hash_key) !== false || get_transient($pending_key) !== false) continue;
-
-        set_transient($pending_key, '1', 30 * MINUTE_IN_SECONDS);
-        
-        wp_schedule_single_event(time() + ($delay_counter * 10), 'freedomtranslate_async_translate', [
-            $hash_key, $content, $site_lang, $lang, $post_id
-        ]);
-        $delay_counter++;
-    }
-}, 10, 3);
-
-/**
- * GARBAGE COLLECTOR
- */
-add_action('post_updated', function($post_id, $post_after, $post_before) {
-    if (wp_is_post_revision($post_id) || wp_is_post_autosave($post_id)) return;
-    if ($post_before->post_content === $post_after->post_content) return;
-
-    global $wpdb;
-    $table = $wpdb->prefix . 'freedomtranslate_cache';
-    
-    $hashes = $wpdb->get_col($wpdb->prepare("SELECT hash_key FROM $table WHERE post_id = %d", $post_id));
-    if (!empty($hashes)) {
-        foreach ($hashes as $h) {
-            delete_transient('freedomtranslate_pending_' . $h);
-            delete_transient('freedomtranslate_progress_' . $h);
-        }
-    }
-    
-    $wpdb->delete($table, ['post_id' => $post_id]);
-}, 10, 3);
 
 function freedomtranslate_async_banner_script($hash_key) {
     $ajax_url = admin_url('admin-ajax.php');
@@ -765,7 +744,7 @@ function freedomtranslate_async_banner_script($hash_key) {
                                 sessionStorage.setItem(sessionFlag, '1');
                                 window.location.reload();
                             }, 2000);
-                        } else if (typeof data.progress !== 'undefined' && data.progress > 0) {
+                        } else if (typeof data.progress !== 'undefined' && data.progress >= 0) {
                             var bns = getBanners();
                             for (var bi = 0; bi < bns.length; bi++) {
                                 var tx = bns[bi].querySelector('.ft-pb-text');
@@ -832,12 +811,15 @@ function freedomtranslate_settings_page() {
         $allowed_modes = ['sync', 'async'];
         $libre_mode = sanitize_text_field(wp_unslash($_POST['freedomtranslate_libre_mode']));
         update_option(FREEDOMTRANSLATE_LIBRE_MODE_OPTION, in_array($libre_mode, $allowed_modes, true) ? $libre_mode : 'async');
-        
+
         $prewarm = isset($_POST['freedomtranslate_prewarm_on_save']) ? '1' : '0';
-        update_option(FREEDOMTRANSLATE_PREWARM_OPTION, $prewarm);
+        update_option('freedomtranslate_prewarm_on_save', $prewarm);
 
         $ttl = max(0, min(365, absint(wp_unslash($_POST['freedomtranslate_cache_ttl_global']))));
         update_option(FREEDOMTRANSLATE_CACHE_TTL_OPTION, $ttl);
+
+        $max_concurrent = max(1, min(50, absint(wp_unslash($_POST['freedomtranslate_max_concurrent_jobs']))));
+        update_option(FREEDOMTRANSLATE_MAX_CONCURRENT_OPTION, $max_concurrent);
 
         if (isset($_POST['freedomtranslate_bot_signatures'])) {
             $bots = array_filter(array_map('trim', preg_split('/\R/', sanitize_textarea_field(wp_unslash($_POST['freedomtranslate_bot_signatures'])))));
@@ -915,12 +897,19 @@ function freedomtranslate_settings_page() {
         if ($post_id > 0) {
             $hashes = $wpdb->get_col($wpdb->prepare("SELECT hash_key FROM $table WHERE post_id = %d", $post_id));
             if (!empty($hashes)) {
+                $active_jobs = get_option('ft_active_jobs_array', []);
                 foreach ($hashes as $h) {
-                    delete_transient('freedomtranslate_pending_' . $h);
-                    delete_transient('freedomtranslate_progress_' . $h); // CRITICAL FIX: Clears the ghost progress
-                    delete_transient('freedomtranslate_ready_' . $h);
+                    $base_hash = preg_replace('/_chunk_\d+$/', '', $h);
+                    delete_transient('freedomtranslate_pending_' . $base_hash);
+                    delete_transient('freedomtranslate_progress_' . $base_hash);
+                    delete_transient('freedomtranslate_ready_' . $base_hash);
+                    if (isset($active_jobs[$base_hash])) unset($active_jobs[$base_hash]);
                 }
+                update_option('ft_active_jobs_array', $active_jobs);
             }
+            
+            $langs = get_option(FREEDOMTRANSLATE_LANGUAGES_OPTION, []);
+            foreach ($langs as $l) delete_transient('ft_lock_' . $post_id . '_' . $l);
             
             $deleted = $wpdb->delete($table, ['post_id' => $post_id]);
             if ($deleted) {
@@ -940,19 +929,52 @@ function freedomtranslate_settings_page() {
         
         $p = esc_sql('freedomtranslate_pending_');
         $pr = esc_sql('freedomtranslate_progress_');
-        $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s", '_transient_' . $p . '%', '_transient_timeout_' . $p . '%', '_transient_' . $pr . '%', '_transient_timeout_' . $pr . '%'));
+        $lck = esc_sql('ft_lock_');
+        $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s", '_transient_' . $p . '%', '_transient_timeout_' . $p . '%', '_transient_' . $pr . '%', '_transient_timeout_' . $pr . '%', '_transient_' . $lck . '%', '_transient_timeout_' . $lck . '%'));
         
+        delete_option('ft_active_jobs_array');
         echo '<div class="notice notice-success"><p>Entire translation database cache cleared successfully.</p></div>';
     }
 
-    if (isset($_POST['freedomtranslate_purge_cron'])) {
-        check_admin_referer('freedomtranslate_purge_cron', 'freedomtranslate_nonce_cron');
-        wp_clear_scheduled_hook('freedomtranslate_async_translate');
-        $p = esc_sql('freedomtranslate_pending_');
-        $pr = esc_sql('freedomtranslate_progress_');
-        $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s", '_transient_' . $p . '%', '_transient_timeout_' . $p . '%', '_transient_' . $pr . '%', '_transient_timeout_' . $pr . '%'));
-        echo '<div class="notice notice-success"><p>All pending translation jobs and safety padlocks have been cleared.</p></div>';
+if (isset($_POST['freedomtranslate_purge_cron'])) {
+    check_admin_referer('freedomtranslate_purge_cron', 'freedomtranslate_nonce_cron');
+    if (!current_user_can('manage_options')) wp_die('You not have the permission');
+
+    set_transient('ft_kill_switch', '1', 120);
+
+    $crons = _get_cron_array();
+    $found = false;
+    if ( is_array( $crons ) ) {
+        foreach ( $crons as $timestamp => $cron_hooks ) {
+            if ( isset( $cron_hooks['freedomtranslate_async_translate'] ) || 
+                 isset( $cron_hooks['freedomtranslate_trigger_prewarm'] ) || 
+                 isset( $cron_hooks['freedomtranslate_master_ping'] ) ) {
+                
+                unset( $crons[$timestamp]['freedomtranslate_async_translate'] );
+                unset( $crons[$timestamp]['freedomtranslate_trigger_prewarm'] );
+                unset( $crons[$timestamp]['freedomtranslate_master_ping'] );
+                if ( empty( $crons[$timestamp] ) ) unset( $crons[$timestamp] );
+                $found = true;
+            }
+        }
     }
+    if ( $found ) update_option( 'cron', $crons );
+
+    global $wpdb;
+    $table = $wpdb->prefix . 'freedomtranslate_cache';
+    $wpdb->query("DELETE FROM $table WHERE hash_key LIKE '%_chunk_%'");
+
+    // 4. Pulizia Transients
+    $prefixes = ['freedomtranslate_pending_', 'freedomtranslate_progress_', 'ft_lock_', 'ft_source_', 'ft_temp_source_', 'freedomtranslate_ready_'];
+    foreach ($prefixes as $prefix) {
+        $escaped_prefix = $wpdb->esc_like($prefix);
+        $wpdb->query("DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient_{$escaped_prefix}%' OR option_name LIKE '_transient_timeout_{$escaped_prefix}%'");
+    }
+    
+    delete_option('ft_active_jobs_array');
+
+    echo '<div class="notice notice-success"><p>PANIC BUTTON ACTIVATED: all queue are cleaned.</p></div>';
+}
 
     if (isset($_POST['freedomtranslate_delete_single_cron'])) {
         check_admin_referer('freedomtranslate_delete_single_cron', 'freedomtranslate_nonce_single_cron');
@@ -963,6 +985,13 @@ function freedomtranslate_settings_page() {
             wp_unschedule_event($timestamp, 'freedomtranslate_async_translate', $args);
             $hash_key = $args[0]; 
             delete_transient('freedomtranslate_pending_' . $hash_key);
+            delete_transient('ft_lock_' . $args[4] . '_' . $args[3]);
+            
+            $active_jobs = get_option('ft_active_jobs_array', []);
+            if (isset($active_jobs[$hash_key])) {
+                unset($active_jobs[$hash_key]);
+                update_option('ft_active_jobs_array', $active_jobs);
+            }
             echo '<div class="notice notice-success"><p>Specific background job cancelled.</p></div>';
         }
     }
@@ -977,7 +1006,7 @@ function freedomtranslate_settings_page() {
     $api_key           = get_option(FREEDOMTRANSLATE_API_KEY_OPTION, '');
     $global_ttl        = get_option(FREEDOMTRANSLATE_CACHE_TTL_OPTION, 30);
     $libre_mode        = get_option(FREEDOMTRANSLATE_LIBRE_MODE_OPTION, 'async');
-    $prewarm           = get_option(FREEDOMTRANSLATE_PREWARM_OPTION, '0');
+    $max_concurrent    = get_option(FREEDOMTRANSLATE_MAX_CONCURRENT_OPTION, 2);
     $static_strings    = get_option(FREEDOMTRANSLATE_STATIC_STRINGS_OPTION, []);
     $active_tab        = isset($_GET['tab']) ? sanitize_text_field($_GET['tab']) : 'general';
     ?>
@@ -1053,16 +1082,16 @@ function freedomtranslate_settings_page() {
 
                 <div id="ui_block_automation">
                     <hr>
-                    <h3>Automation & Cache</h3>
+                    <h3>Cache & Performance</h3>
                     <table class="form-table">
                         <tr>
                             <th scope="row">Auto-Translate on Save</th>
                             <td>
                                 <label>
-                                    <input type="checkbox" name="freedomtranslate_prewarm_on_save" value="1" <?php checked($prewarm, '1'); ?>>
+                                    <?php $prewarm_val = get_option('freedomtranslate_prewarm_on_save', '0'); ?>
+                                    <input type="checkbox" name="freedomtranslate_prewarm_on_save" value="1" <?php checked($prewarm_val, '1'); ?>>
                                     <strong>Automatically translate posts in background when saved</strong>
                                 </label>
-                                <p class="description">If enabled, when you publish/update a post, WP-Cron will trigger translations for all enabled languages. (Requires AI/LibreTranslate)</p>
                             </td>
                         </tr>
                         <tr>
@@ -1070,6 +1099,13 @@ function freedomtranslate_settings_page() {
                             <td>
                                 <input type="number" id="freedomtranslate_cache_ttl_global" name="freedomtranslate_cache_ttl_global" value="<?php echo esc_attr($global_ttl); ?>" min="0" max="365" style="width: 80px;">
                                 <p class="description">Set to <strong>0</strong> to make cache permanent (it will never expire). Otherwise, set the expiration in days (e.g. 30).</p>
+                            </td>
+                        </tr>
+                        <tr>
+                            <th scope="row"><label for="freedomtranslate_max_concurrent_jobs">Max Concurrent Translations</label></th>
+                            <td>
+                                <input type="number" id="freedomtranslate_max_concurrent_jobs" name="freedomtranslate_max_concurrent_jobs" value="<?php echo esc_attr($max_concurrent); ?>" min="1" max="50" style="width: 80px;">
+                                <p class="description">Limit simultaneous background AI translation jobs. Local LLMs (like Ollama on Mac Mini) perform best with <strong>1 o 2</strong> concurrent jobs to prevent RAM exhaustion and slowdowns.</p>
                             </td>
                         </tr>
                     </table>
@@ -1211,7 +1247,6 @@ function freedomtranslate_settings_page() {
                 global $wpdb;
                 $active_hashes = [];
 
-                // 1. Peschiamo gli hash attivi dalla coda WP-Cron (Infallibile anche con Redis)
                 $crons = _get_cron_array();
                 if (!empty($crons)) {
                     foreach ($crons as $cron_hooks) {
@@ -1225,7 +1260,6 @@ function freedomtranslate_settings_page() {
                     }
                 }
 
-                // 2. Peschiamo gli hash dalle porzioni temporanee salvate nella tabella custom
                 $table = $wpdb->prefix . 'freedomtranslate_cache';
                 $chunk_rows = $wpdb->get_results("SELECT hash_key FROM $table WHERE hash_key LIKE '%_chunk_%'");
                 if (!empty($chunk_rows)) {
@@ -1235,7 +1269,6 @@ function freedomtranslate_settings_page() {
                     }
                 }
 
-                // 3. Fallback: Query diretta (Per chi non usa sistemi di Object Cache)
                 $progress_options = $wpdb->get_results("SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE '_transient_freedomtranslate_progress_%'");
                 if (!empty($progress_options)) {
                     foreach ($progress_options as $opt) {
@@ -1246,7 +1279,6 @@ function freedomtranslate_settings_page() {
 
                 $active_translations = [];
                 
-                // CRITICAL FIX: Interroghiamo la RAM (get_transient) per ogni hash scoperto!
                 foreach (array_keys($active_hashes) as $hash) {
                     $data = get_transient('freedomtranslate_progress_' . $hash);
                     if (is_array($data) && isset($data['total']) && $data['total'] > 0) {
@@ -1342,8 +1374,8 @@ function freedomtranslate_settings_page() {
                                 $time_diff = $job['timestamp'] - time();
                                 $when = $time_diff > 0 ? "In " . human_time_diff(time(), $job['timestamp']) : "<strong style='color:#d63638;'>Processing now / Queued</strong>";
                                 
-                                $post_id = isset($job['args'][4]) ? $job['args'][4] : 'Unknown';
-                                $target_lang = isset($job['args'][3]) ? strtoupper($job['args'][3]) : 'Unknown';
+                                $post_id = isset($job['args'][3]) ? $job['args'][3] : 'Unknown';
+                                $target_lang = isset($job['args'][2]) ? strtoupper($job['args'][2]) : 'Unknown';
                                 $encoded_args = base64_encode(serialize($job['args']));
                             ?>
                                 <tr>
@@ -1488,16 +1520,228 @@ function freedomtranslate_settings_page() {
     <?php
 }
 
+/**
+ * AUTO-PREWARM ON SAVE
+ */
 add_action('save_post', function($post_id) {
     if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) return;
-    if (!isset($_POST['freedomtranslate_meta_nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['freedomtranslate_meta_nonce'])), 'freedomtranslate_metabox')) return;
-    if (!current_user_can('edit_post', $post_id)) return;
+    if (wp_is_post_revision($post_id)) return;
 
-    if (isset($_POST['freedomtranslate_exclude'])) update_post_meta($post_id, '_freedomtranslate_exclude', '1');
-    else delete_post_meta($post_id, '_freedomtranslate_exclude');
+    if (get_transient('ft_just_saved_' . $post_id)) return;
+    set_transient('ft_just_saved_' . $post_id, '1', 10);
+    // -----------------------------------------
+
+    if (get_option('freedomtranslate_prewarm_on_save', '0') !== '1') return;
+    if (get_post_meta($post_id, '_freedomtranslate_exclude', true) === '1') return;
+
+    $post = get_post($post_id);
+    if (!$post || $post->post_status !== 'publish') return;
+
+    $service = get_option('freedomtranslate_service', 'libretranslate');
+    if ($service !== 'libretranslate') return;
+
+    $site_lang = substr(get_locale(), 0, 2);
+    $enabled_langs = get_option('freedomtranslate_languages', []);
+
+    $content = is_string($post->post_content) ? $post->post_content : '';
+    $title = is_string($post->post_title) ? $post->post_title : '';
+    $post_modified = isset($post->post_modified) ? $post->post_modified : '';
+
+    $delay = 0;
+    
+    foreach ($enabled_langs as $lang) {
+        if ($lang === $site_lang) continue;
+
+        if (!empty($content)) {
+            $t_hash = md5("post_{$post_id}_the_title_{$site_lang}_{$lang}_{$service}_" . md5($title));
+            if (ft_get_cache($c_hash) === false && !get_transient('freedomtranslate_pending_' . $c_hash)) {
+                set_transient('freedomtranslate_pending_' . $c_hash, '1', 30 * MINUTE_IN_SECONDS);
+                set_transient('ft_source_' . $c_hash, $content, 2 * HOUR_IN_SECONDS);
+                
+                wp_schedule_single_event(time() + $delay, 'freedomtranslate_async_translate', [$c_hash, $site_lang, $lang, $post_id]);
+                $delay += 2;
+            }
+        }
+
+        if (!empty($title)) {
+            $t_hash = md5("post_{$post_id}_{$post_modified}_the_title_{$site_lang}_{$lang}_{$service}_" . md5($title));
+            if (ft_get_cache($t_hash) === false && !get_transient('freedomtranslate_pending_' . $t_hash)) {
+                set_transient('freedomtranslate_pending_' . $t_hash, '1', 30 * MINUTE_IN_SECONDS);
+                set_transient('ft_source_' . $t_hash, $title, 2 * HOUR_IN_SECONDS);
+                
+                wp_schedule_single_event(time() + $delay, 'freedomtranslate_async_translate', [$t_hash, $site_lang, $lang, $post_id]);
+                $delay += 2;
+            }
+        }
+    }
 });
 
-// Auto-purge cron per la tabella custom
+add_action('freedomtranslate_trigger_prewarm', function($post_id) {
+    $post = get_post($post_id);
+    if (!$post || $post->post_status !== 'publish') return;
+
+    $site_lang = substr(get_locale(), 0, 2);
+    $enabled_langs = get_option('freedomtranslate_languages', []);
+    $service = get_option('freedomtranslate_service', 'libretranslate');
+
+    $content = is_string($post->post_content) ? $post->post_content : '';
+    $title = is_string($post->post_title) ? $post->post_title : '';
+    $post_modified = isset($post->post_modified) ? $post->post_modified : '';
+
+    $delay = 0;
+    foreach ($enabled_langs as $lang) {
+        if ($lang === $site_lang) continue;
+
+        if (!empty($content)) {
+            $c_hash = md5("post_{$post_id}_{$post_modified}_the_content_{$site_lang}_{$lang}_{$service}_" . md5($content));
+            if (ft_get_cache($c_hash) === false && !get_transient('freedomtranslate_pending_' . $c_hash)) {
+                set_transient('freedomtranslate_pending_' . $c_hash, '1', 30 * MINUTE_IN_SECONDS);
+                set_transient('ft_source_' . $c_hash, $content, 2 * HOUR_IN_SECONDS);
+                
+                wp_schedule_single_event(time() + $delay, 'freedomtranslate_async_translate', [$c_hash, $site_lang, $lang, $post_id]);
+                $delay += 2;
+            }
+        }
+
+        if (!empty($title)) {
+            $t_hash = md5("post_{$post_id}_{$post_modified}_the_title_{$site_lang}_{$lang}_{$service}_" . md5($title));
+            if (ft_get_cache($t_hash) === false && !get_transient('freedomtranslate_pending_' . $t_hash)) {
+                set_transient('freedomtranslate_pending_' . $t_hash, '1', 30 * MINUTE_IN_SECONDS);
+                set_transient('ft_source_' . $t_hash, $title, 2 * HOUR_IN_SECONDS);
+                
+                wp_schedule_single_event(time() + $delay, 'freedomtranslate_async_translate', [$t_hash, $site_lang, $lang, $post_id]);
+                $delay += 2;
+            }
+        }
+    }
+});
+
+add_action('freedomtranslate_master_ping', function($post_id) {
+    $site_lang = substr(get_locale(), 0, 2);
+    $enabled_langs = get_option(FREEDOMTRANSLATE_LANGUAGES_OPTION, []);
+    $url = get_permalink($post_id);
+    
+    if (!$url) return;
+
+    foreach ($enabled_langs as $lang) {
+        if ($lang === $site_lang) continue;
+        
+        $ping_url = add_query_arg('freedomtranslate_lang', $lang, $url);
+        wp_remote_get($ping_url, ['timeout' => 0.1, 'blocking' => false, 'sslverify' => false]);
+    }
+});
+
+// Auto-purge cron
+register_activation_hook(__FILE__, function() {
+    if (!wp_next_scheduled('freedomtranslate_auto_purge')) wp_schedule_event(time(), 'daily', 'freedomtranslate_auto_purge');
+});
+register_deactivation_hook(__FILE__, function() {
+    wp_clear_scheduled_hook('freedomtranslate_auto_purge');
+});
+add_action('freedomtranslate_auto_purge', function() {
+    global $wpdb;
+    $table = $wpdb->prefix . 'freedomtranslate_cache';
+    
+    $wpdb->query("DELETE FROM $table WHERE expires_at IS NOT NULL AND expires_at < NOW()");
+    
+    $p = esc_sql('freedomtranslate_pending_');
+    $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s", '_transient_' . $p . '%', '_transient_timeout_' . $p . '%'));
+});
+
+// Google Hash JS injection
+add_action('wp_footer', function() {
+    if (get_option(FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, '') !== 'googlehash') return;
+    $post_id = get_the_ID();
+    if ($post_id && get_post_meta($post_id, '_freedomtranslate_exclude', true) === '1') return;
+
+    $user_lang = freedomtranslate_get_user_lang();
+    $site_lang = substr(get_locale(), 0, 2);
+    ?>
+    <div id="google_translate_element" style="display:none;"></div>
+    <script type="text/javascript">
+        function googleTranslateElementInit() {
+            new google.translate.TranslateElement({ pageLanguage: '<?php echo esc_js($site_lang); ?>' }, 'google_translate_element');
+        }
+    </script>
+    <script type="text/javascript" src="//translate.google.com/translate_a/element.js?cb=googleTranslateElementInit"></script>
+    <script type="text/javascript">
+    function getCookie(name) {
+        var match = document.cookie.match(new RegExp('(^| )' + name + '=([^;]+)'));
+        return match ? match[2] : null;
+    }
+    document.addEventListener('DOMContentLoaded', function() {
+        var userLang = getCookie('freedomtranslate_lang') || '<?php echo esc_js($user_lang); ?>';
+        var siteLang = '<?php echo esc_js($site_lang); ?>';
+        if (userLang !== siteLang && window.location.hash.indexOf('googtrans') === -1) {
+            if (!sessionStorage.getItem('ft_google_redirected')) {
+                sessionStorage.setItem('ft_google_redirected', '1');
+                window.location.hash = 'googtrans(' + siteLang + '|' + userLang + ')';
+                window.location.reload();
+            }
+        }
+    });
+    </script>
+    <?php
+});
+
+add_action('freedomtranslate_trigger_prewarm', function($post_id) {
+    $post = get_post($post_id);
+    if (!$post || $post->post_status !== 'publish') return;
+
+    $site_lang = substr(get_locale(), 0, 2);
+    $enabled_langs = get_option('freedomtranslate_languages', []);
+    $service = get_option('freedomtranslate_service', 'libretranslate');
+
+    $content = is_string($post->post_content) ? $post->post_content : '';
+    $title = is_string($post->post_title) ? $post->post_title : '';
+    $post_modified = isset($post->post_modified) ? $post->post_modified : '';
+
+    $delay = 0;
+    foreach ($enabled_langs as $lang) {
+        if ($lang === $site_lang) continue;
+
+        if (!empty($content)) {
+            $c_hash = md5("post_{$post_id}_{$post_modified}_the_content_{$site_lang}_{$lang}_{$service}_" . md5($content));
+            if (ft_get_cache($c_hash) === false && !get_transient('freedomtranslate_pending_' . $c_hash)) {
+                set_transient('freedomtranslate_pending_' . $c_hash, '1', 30 * MINUTE_IN_SECONDS);
+                
+                set_transient('ft_source_' . $c_hash, $content, 2 * HOUR_IN_SECONDS);
+                
+                wp_schedule_single_event(time() + $delay, 'freedomtranslate_async_translate', [$c_hash, $site_lang, $lang, $post_id]);
+                $delay += 2;
+            }
+        }
+
+        if (!empty($title)) {
+            $t_hash = md5("post_{$post_id}_{$post_modified}_the_title_{$site_lang}_{$lang}_{$service}_" . md5($title));
+            if (ft_get_cache($t_hash) === false && !get_transient('freedomtranslate_pending_' . $t_hash)) {
+                set_transient('freedomtranslate_pending_' . $t_hash, '1', 30 * MINUTE_IN_SECONDS);
+                
+                set_transient('ft_source_' . $t_hash, $title, 2 * HOUR_IN_SECONDS);
+                
+                wp_schedule_single_event(time() + $delay, 'freedomtranslate_async_translate', [$t_hash, $site_lang, $lang, $post_id]);
+                $delay += 2;
+            }
+        }
+    }
+});
+
+add_action('freedomtranslate_master_ping', function($post_id) {
+    $site_lang = substr(get_locale(), 0, 2);
+    $enabled_langs = get_option(FREEDOMTRANSLATE_LANGUAGES_OPTION, []);
+    $url = get_permalink($post_id);
+    
+    if (!$url) return;
+
+    foreach ($enabled_langs as $lang) {
+        if ($lang === $site_lang) continue;
+        
+        $ping_url = add_query_arg('freedomtranslate_lang', $lang, $url);
+        wp_remote_get($ping_url, ['timeout' => 0.1, 'blocking' => false, 'sslverify' => false]);
+    }
+});
+
+// Auto-purge cron
 register_activation_hook(__FILE__, function() {
     if (!wp_next_scheduled('freedomtranslate_auto_purge')) wp_schedule_event(time(), 'daily', 'freedomtranslate_auto_purge');
 });
