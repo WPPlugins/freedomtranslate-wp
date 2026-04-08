@@ -4,7 +4,7 @@ Tags: translate, multilingual, libretranslate, localization, language
 Requires at least: 5.0
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 1.6.8
+Stable tag: 1.8.0
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -55,6 +55,25 @@ The original untranslated text will be shown.
 3. Language dropdown from shortcode `[freedomtranslate_selector]`
 
 == Changelog ==
+
+= 1.8.0 =
+Major Refactor: Custom DB engine, concurrency limits, and WP_List_Table
+
+Features:
+Migrated from volatile transients to a robust custom database table (freedomtranslate_cache) for reliable state and queue management.
+Implemented strict concurrency limits for background translation workers to prevent server overload.
+Replaced external DataTables CDN with native WP_List_Table, ensuring full GDPR compliance and native WordPress UI integration.
+Added native database search functionality to the Translated Posts Registry.
+Added "Start Now" (VIP pass) and "Cancel" actions for granular control over individual pending translations.
+Upgraded the "Panic Button" to safely kill background workers and accurately clear orphaned database chunks.
+
+Refactor:
+Completely removed legacy cleanup scripts and heavy direct queries on the wp_options table.
+Consolidated redundant the_content filters for automatic language selector injection.
+Optimized UI state rendering to accurately reflect pending, processing, and completed statuses.
+
+Fixes:
+Resolved a critical infinite loop bug related to database version checking on admin_init (moved to plugins_loaded).
 
 = 1.6.8 =
 *Bump version to 1.6.8 and cleaned-up the code
