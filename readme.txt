@@ -4,7 +4,7 @@ Tags: translate, multilingual, libretranslate, localization, language
 Requires at least: 5.0
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 1.8.6
+Stable tag: 1.8.8
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -55,6 +55,9 @@ The original untranslated text will be shown.
 3. Language dropdown from shortcode `[freedomtranslate_selector]`
 
 == Changelog ==
+
+= 1.8.8 =
+Bump version to 1.8.8 and update database version
 
 = 1.8.6 =
 Bump version to 1.8.6 and update static string Handling
