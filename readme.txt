@@ -56,6 +56,9 @@ The original untranslated text will be shown.
 
 == Changelog ==
 
+= 1.9.0 =
+Updated plugin version to 1.9.0 and added API timeout settings.
+
 = 1.8.9 =
 Bump version to 1.8.9 and update progress display, enhance languages tab with shortcode instructions
 
