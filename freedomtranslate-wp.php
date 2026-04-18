@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate on-the-fly with AI or remote URL with API + custom database cache, and static strings manager.
-Version: 1.9.9
+Version: 2.0.0
 Author: thefreedom
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
@@ -385,10 +385,12 @@ function freedomtranslate_translate_google_official($text, $source, $target, $fo
         'headers' => ['Content-Type'=>'application/json'],
         'timeout' => $timeout,
     ]);
-    if (is_wp_error($response)) return $text;
+    
+    // RETURN REAL ERROR INSTEAD OF SILENT FALLBACK
+    if (is_wp_error($response)) return $response; 
+    
     $json = json_decode(wp_remote_retrieve_body($response), true);
-    return isset($json['data']['translations']['translatedText'])
-        ? $json['data']['translations']['translatedText'] : $text;
+    return isset($json['data']['translations']['translatedText']) ? $json['data']['translations']['translatedText'] : new WP_Error('api_error', 'Missing translatedText');
 }
 
 function freedomtranslate_translate_libre( $text, $source, $target, $format = 'text', $job_id = '' ) {
@@ -399,17 +401,19 @@ function freedomtranslate_translate_libre( $text, $source, $target, $format = 't
 
     $body = ['q'=>$text,'source'=>$source,'target'=>$target,'format'=>$format];
     if (!empty( $job_id)) {
-    $body['job_id'] = $job_id;
+        $body['job_id'] = $job_id;
     }
     if (!empty($api_key)) {
-    $body['api_key'] = $api_key;
+        $body['api_key'] = $api_key;
     }
     
     $response = wp_remote_post($api_url, ['body'=>$body,'timeout'=>$timeout]);
-    if (is_wp_error($response)) return $text;
+    
+    // RETURN REAL ERROR INSTEAD OF SILENT FALLBACK
+    if (is_wp_error($response)) return $response;
     
     $json = json_decode(wp_remote_retrieve_body($response), true);
-    return isset($json['translatedText']) ? $json['translatedText'] : $text;
+    return isset($json['translatedText']) ? $json['translatedText'] : new WP_Error('api_error', 'Missing translatedText');
 }
 
 function freedomtranslate_protect_excluded_words_in_html($html, $excluded_words) {
@@ -509,6 +513,8 @@ function freedomtranslate_translate($text, $source, $target, $format = 'text', $
             break;
     }
 
+    if (is_wp_error($translated)) return $text;
+
     if (!empty($placeholders)) {
         $translated = freedomtranslate_restore_excluded_words_in_html($translated, $placeholders);
     }
@@ -536,6 +542,12 @@ function freedomtranslate_string_worker($string_id, $text, $site_lang, $target_l
     } else {
         $translated = freedomtranslate_translate_libre($text, $site_lang, $target_lang, 'text');
     }
+
+    if (is_wp_error($translated_chunk)) {
+            // Write 'timeout' status to DB and abort worker immediately
+            ft_update_progress($hash_key, $post_id, $user_lang, $done_chunks, 'timeout', $total_chunks);
+            return; 
+        }
 
     if ($translated !== $text && !empty(trim($translated))) {
         
@@ -584,6 +596,7 @@ function freedomtranslate_string_worker($string_id, $text, $site_lang, $target_l
 }
 
 function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_id) {
+    // Check if the panic button was pressed
     if (get_transient('ft_kill_switch')) return;
 
     set_time_limit(0);
@@ -597,19 +610,41 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
     $is_processing = ($current_status && $current_status->status === 'processing');
 
     if (!$is_processing) {
+        // Prevent Race Conditions when multiple crons fire at the exact same millisecond
+        $lock_name = 'ft_lock_worker_startup';
+        $locked = false;
+        $attempts = 0;
+        
+        while ($attempts < 30) {
+            if (false === get_transient($lock_name)) {
+                set_transient($lock_name, '1', 5);
+                $locked = true;
+                break;
+            }
+            usleep(50000); 
+            $attempts++;
+        }
+
         global $wpdb;
         $table = $wpdb->prefix . 'freedomtranslate_cache';
         
+        // Count currently active translation jobs
         $active_count = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table WHERE status = 'processing'");
         
         if ($active_count >= $max_concurrent) {
-            wp_schedule_single_event(time() + rand(300, 600), 'freedomtranslate_async_translate', [$hash_key, $site_lang, $user_lang, $post_id, uniqid('', true)]);
+            if ($locked) delete_transient($lock_name);
+            // Reschedule with a random delay if queue is full to avoid infinite stacking
+            wp_schedule_single_event(time() + rand(30, 90), 'freedomtranslate_async_translate', [$hash_key, $site_lang, $user_lang, $post_id, uniqid('', true)]);
             return;
         }
 
-        ft_update_progress($hash_key, $post_id, $user_lang, 0, 'processing', $total_chunks);
+        // Lock acquired and under limit: claim this job
+        ft_update_progress($hash_key, $post_id, $user_lang, 0, 'processing', 0);
+        
+        if ($locked) delete_transient($lock_name);
     }
 
+    // Determine what content needs to be translated based on hash and post type
     if ($post->post_type === 'nav_menu_item') {
         $source_text = $post->post_title;
 
@@ -642,14 +677,21 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
     $done_chunks = ($current_status && $current_status->status === 'processing') ? (int) $current_status->progress : 0;
 
     $start_time = time();
-    // Sync the loop with the api timeout, plus 10 second of margin
+    // Sync the loop with the api timeout, plus 10 seconds of margin
     $api_timeout = (int) get_option('freedomtranslate_api_timeout', 120);
     $max_execution_time = $api_timeout + 10;
 
     while ($done_chunks < $total_chunks) {
-        if (get_transient('ft_kill_switch')) return; 
+        // Double check kill switch or pause signal during heavy loops
+        if (get_transient('ft_kill_switch') || get_transient('ft_pause_' . $hash_key)) { 
+            if (get_transient('ft_pause_' . $hash_key)) {
+                delete_transient('ft_pause_' . $hash_key);
+                ft_update_progress($hash_key, $post_id, $user_lang, $done_chunks, 'paused', $total_chunks);
+            }
+            return; 
+        } 
 
-        // check engine
+        // Check selected translation engine
         $service = get_option(FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, 'libretranslate');
         
         if ($service === 'google_official') {
@@ -657,29 +699,42 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
         } else {
             $translated_chunk = freedomtranslate_translate_libre($chunks[ $done_chunks ], $site_lang, $user_lang, 'html', $hash_key);
         }
+
+        // Catch timeout or connection errors gracefully
+        if (is_wp_error($translated_chunk)) {
+            // Write 'timeout' status to DB and abort worker immediately
+            ft_update_progress($hash_key, $post_id, $user_lang, $done_chunks, 'timeout', $total_chunks);
+            return; 
+        }
         
+        // Save the translated chunk temporarily
         $chunk_hash = $hash_key . '_chunk_' . $done_chunks;
         ft_set_cache($chunk_hash, $translated_chunk, $post_id, $user_lang, DAY_IN_SECONDS * 2, 'chunk_temp');
 
         $done_chunks++;
         ft_update_progress($hash_key, $post_id, $user_lang, $done_chunks, 'processing', $total_chunks);
 
+        // Break loop and reschedule if execution time limit is reached
         if ($done_chunks < $total_chunks && (time() - $start_time) >= $max_execution_time) {
             wp_schedule_single_event(time(), 'freedomtranslate_async_translate', [$hash_key, $site_lang, $user_lang, $post_id, uniqid('', true)]);
             return; 
         }
     }
 
+    // Assemble the final content from cached chunks
     $final_content = '';
     for ($i = 0; $i < $total_chunks; $i++) {
         $chunk_part = ft_get_cache($hash_key . '_chunk_' . $i);
         $final_content .= ($chunk_part !== false) ? $chunk_part : '';
     }
 
+    // Restore shortcodes before saving
     $final_content = freedomtranslate_restore_shortcodes($final_content, $sc_placeholders);
 
     global $wpdb;
     $table = $wpdb->prefix . 'freedomtranslate_cache';
+    
+    // Save the fully translated content into the main database record
     $wpdb->replace($table, [
         'hash_key'    => $hash_key,
         'post_id'     => $post_id,
@@ -690,16 +745,17 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
         'expires_at'  => gmdate('Y-m-d H:i:s', time() + (DAY_IN_SECONDS * freedomtranslate_get_ttl_days($post_id)))
     ]);
 
+    // Cleanup temporary chunks
     $wpdb->query($wpdb->prepare("DELETE FROM $table WHERE hash_key LIKE %s", $hash_key . '_chunk_%'));
     delete_option('ft_job_' . $hash_key);
 
+    // Look for the next pending job in the queue and start it
     $next_job = $wpdb->get_row("SELECT hash_key, target_lang, post_id FROM $table WHERE status = 'pending' LIMIT 1");
     if ($next_job) {
-wp_schedule_single_event(time() + 2, 'freedomtranslate_async_translate', [
-$next_job->hash_key, $site_lang, $next_job->target_lang, $next_job->post_id, uniqid('', true)
-]);
+        wp_schedule_single_event(time() + 2, 'freedomtranslate_async_translate', [
+            $next_job->hash_key, $site_lang, $next_job->target_lang, $next_job->post_id, uniqid('', true)
+        ]);
     }
-
 }
 
 function freedomtranslate_split_html_into_chunks($html, $max_chars = 500) {
@@ -993,10 +1049,9 @@ class FreedomTranslate_Queue_Table extends WP_List_Table {
                 $status_label = strtoupper($item['status']);
                 if ($item['status'] === 'cron_only') $status_label = 'ZOMBIE CRON';
                 
-                // QUI CI SONO GLI ID MANGIATI DAL JAVASCRIPT!
                 $html = '<div style="margin-bottom: 5px;" id="ft_status_wrap_' . $safe_id . '"><span id="ft_status_badge_' . $safe_id . '" style="background: ' . $bg_color . '; color: #fff; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: bold;">' . esc_html($status_label) . '</span></div>';
                 
-                if (in_array($item['status'], ['pending', 'processing'])) {
+                if (in_array($item['status'], ['pending', 'processing', 'timeout'])) {
                     $percent = 0;
                     $visual_width = 5;
                     $label = 'Chunk: ' . $item['progress'] . ' / ? (Waiting...)';
@@ -1022,11 +1077,15 @@ class FreedomTranslate_Queue_Table extends WP_List_Table {
                 $nonce_val = wp_create_nonce('ft_queue_action');
                 $html = '<div style="display: flex; gap: 8px; align-items: center;">';
                 
-                if ($item['status'] === 'pending') {
-                    $html .= '<button class="button button-small button-primary ft-ajax-start" data-post="' . esc_attr($item['post_id']) . '" data-lang="' . esc_attr($item['lang']) . '" data-nonce="' . esc_attr($nonce_val) . '">Start Now</button>';
+                if (in_array($item['status'], ['pending', 'timeout', 'paused'])) {
+                    $btn_text = in_array($item['status'], ['timeout', 'paused']) ? 'Resume Job' : 'Start Now';
+                    $html .= '<button class="button button-small button-primary ft-ajax-start" data-post="' . esc_attr($item['post_id']) . '" data-lang="' . esc_attr($item['lang']) . '" data-nonce="' . esc_attr($nonce_val) . '">' . $btn_text . '</button>';
+                }
+                if (in_array($item['status'], ['pending', 'processing'])) {
+                    $html .= '<button class="button button-small ft-ajax-pause" style="margin-left: 4px;" data-post="' . esc_attr($item['post_id']) . '" data-lang="' . esc_attr($item['lang']) . '" data-nonce="' . esc_attr($nonce_val) . '">Pause</button>';
                 }
 
-                $html .= '<button class="button button-small ft-ajax-cancel" style="color: #d63638; border-color: #d63638;" data-post="' . esc_attr($item['post_id']) . '" data-lang="' . esc_attr($item['lang']) . '" data-nonce="' . esc_attr($nonce_val) . '">Cancel</button>';
+                $html .= '<button class="button button-small ft-ajax-cancel" style="color: #d63638; border-color: #d63638; margin-left: 4px;" data-post="' . esc_attr($item['post_id']) . '" data-lang="' . esc_attr($item['lang']) . '" data-nonce="' . esc_attr($nonce_val) . '">Cancel</button>';
                 $html .= '</div>';
                 
                 return $html;
@@ -1044,7 +1103,7 @@ class FreedomTranslate_Queue_Table extends WP_List_Table {
         global $wpdb;
         $table = $wpdb->prefix . 'freedomtranslate_cache';
         
-        $db_jobs = $wpdb->get_results("SELECT * FROM $table WHERE status IN ('pending', 'processing')");
+       $db_jobs = $wpdb->get_results("SELECT * FROM $table WHERE status IN ('pending', 'processing', 'timeout', 'paused')");
         $unified_data = [];
 
         foreach ($db_jobs as $job) {
@@ -1276,7 +1335,7 @@ add_action('admin_init', function() {
                 if ($lang === $site_lang) continue;
 
                 wp_schedule_single_event(time() + $delay, 'freedomtranslate_async_string_translate', [$id, $text, $site_lang, $lang, uniqid('', true)]);
-                $delay += 2;
+                $delay += 15;
             }
 
             wp_redirect(admin_url('options-general.php?page=freedomtranslate&tab=static_strings&ft_msg=string_saved'));
@@ -1290,6 +1349,9 @@ function freedomtranslate_settings_page() {
 
     global $wpdb;
     $table = $wpdb->prefix . 'freedomtranslate_cache';
+
+    // Check if the queue is active (pending, processing, or timeout)
+    $active_jobs_count = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table WHERE status IN ('pending', 'processing', 'timeout')");
 
     // --- FORM HANDLERS ---
     // --- HANDLER: DIRECT TRANSLATE PUSH ---
@@ -1332,7 +1394,7 @@ function freedomtranslate_settings_page() {
                     if (!empty($post->post_title)) {
                         ft_update_progress($t_hash, $post_id, $lang, 0, 'pending');
                         wp_schedule_single_event(time() + $delay, 'freedomtranslate_async_translate', [$t_hash, $site_lang, $lang, $post_id, uniqid('', true)]);
-                        $delay += 2; 
+                        $delay += 5; 
                         $queued_count++;
                     }
 
@@ -1343,7 +1405,7 @@ function freedomtranslate_settings_page() {
                     if (!empty($post->post_content)) {
                         ft_update_progress($c_hash, $post_id, $lang, 0, 'pending');
                         wp_schedule_single_event(time() + $delay, 'freedomtranslate_async_translate', [$c_hash, $site_lang, $lang, $post_id, uniqid('', true)]);
-                        $delay += 3;
+                        $delay += 45;
                         $queued_count++;
                     }
                     
@@ -1354,7 +1416,7 @@ function freedomtranslate_settings_page() {
                     if (!empty($post->post_excerpt)) {
                         ft_update_progress($e_hash, $post_id, $lang, 0, 'pending');
                         wp_schedule_single_event(time() + $delay, 'freedomtranslate_async_translate', [$e_hash, $site_lang, $lang, $post_id, uniqid('', true)]);
-                        $delay += 2;
+                        $delay += 15;
                         $queued_count++;
                     }
                 }
@@ -1507,7 +1569,7 @@ function freedomtranslate_settings_page() {
                     [$id, $text, $site_lang, $lang, uniqid('', true)]
                 );
                 
-                $delay += 2; // Increment delay by 2 seconds for each language
+                $delay += 15; // Increment delay by 15 seconds for each language
             }
             }
             echo '<script>window.location.href="' . esc_url_raw(add_query_arg('ft_msg', 'retranslated', $clean_url)) . '";</script>';
@@ -1537,7 +1599,18 @@ function freedomtranslate_settings_page() {
 
     elseif (isset($_POST['freedomtranslate_save_general'])) {
         check_admin_referer('freedomtranslate_save_general', 'freedomtranslate_nonce_general');
-        update_option(FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, sanitize_text_field(wp_unslash($_POST['translation_service'])));
+        
+        // Prevent engine swap if queue is not empty
+        $new_service = sanitize_text_field(wp_unslash($_POST['translation_service']));
+        $old_service = get_option(FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, 'libretranslate');
+
+        if (isset($active_jobs_count) && $active_jobs_count > 0 && $new_service !== $old_service) {
+            echo '<div class="notice notice-error"><p><strong>Error:</strong> You cannot change the translation service while there are active jobs in the queue. Please clear or complete the queue first.</p></div>';
+            // Force the old service to stay in the variable for the rest of the saving logic
+            $new_service = $old_service;
+        }
+
+        update_option(FREEDOMTRANSLATE_TRANSLATION_SERVICE_OPTION, $new_service);
         
         $mode = sanitize_text_field(wp_unslash($_POST['lang_detection_mode']));
         update_option(FREEDOMTRANSLATE_LANG_DETECTION_MODE_OPTION, $mode);
@@ -1769,9 +1842,19 @@ function freedomtranslate_settings_page() {
                     <tr>
                         <th scope="row">Select Engine</th>
                         <td>
-                            <label><input type="radio" name="translation_service" value="libretranslate" onchange="ftToggleServiceUI()" <?php checked($current_service,'libretranslate'); ?>> AI / LibreTranslate (Local/Remote)</label><br>
-                            <label><input type="radio" name="translation_service" value="google_official" onchange="ftToggleServiceUI()" <?php checked($current_service,'google_official'); ?>> Google Cloud API (Official - Paid)</label><br>
-                            <label><input type="radio" name="translation_service" value="googlehash" onchange="ftToggleServiceUI()" <?php checked($current_service,'googlehash'); ?>> Google Translate (free hash-based)</label>
+                            <?php if ($active_jobs_count > 0) : ?>
+                                <p style="color: #d63638; font-weight: bold; margin-bottom: 10px;">
+                                    ⚠️ Engine selection is locked. Clear the <a href="?page=freedomtranslate&tab=queue_monitor">Queue Monitor</a> to change the service.
+                                </p>
+                            <?php endif; ?>
+
+                            <label><input type="radio" name="translation_service" value="libretranslate" onchange="ftToggleServiceUI()" <?php checked($current_service,'libretranslate'); ?> <?php disabled($active_jobs_count > 0); ?>> AI / LibreTranslate (Local/Remote)</label><br>
+                            <label><input type="radio" name="translation_service" value="google_official" onchange="ftToggleServiceUI()" <?php checked($current_service,'google_official'); ?> <?php disabled($active_jobs_count > 0); ?>> Google Cloud API (Official - Paid)</label><br>
+                            <label><input type="radio" name="translation_service" value="googlehash" onchange="ftToggleServiceUI()" <?php checked($current_service,'googlehash'); ?> <?php disabled($active_jobs_count > 0); ?>> Google Translate (free hash-based)</label>
+                            
+                            <?php if ($active_jobs_count > 0) : ?>
+                                <input type="hidden" name="translation_service" value="<?php echo esc_attr($current_service); ?>">
+                            <?php endif; ?>
                         </td>
                     </tr>
                 </table>
@@ -2077,15 +2160,14 @@ function freedomtranslate_settings_page() {
                     var checkboxes = form.querySelectorAll('input[name="direct_langs[]"]:checked');
                     var selectedLangs = Array.from(checkboxes).map(cb => cb.value);
 
+                    // If no languages selected, append the trigger and let PHP handle the error validation
                     if (selectedLangs.length === 0) {
-                        form.submit(); // Let PHP handle the error validation
+                        triggerRealSubmit(form);
                         return;
                     }
 
                     var formData = new FormData();
                     formData.append('action', 'ft_check_existing_translations');
-                    // We reuse the existing queue action nonce from the environment if available, 
-                    // or generate a new one via inline PHP
                     formData.append('nonce', '<?php echo wp_create_nonce("ft_queue_action"); ?>');
                     formData.append('post_id', postInput);
                     selectedLangs.forEach(lang => formData.append('langs[]', lang));
@@ -2101,17 +2183,27 @@ function freedomtranslate_settings_page() {
                         
                         if (data.exists) {
                             if (confirm('Are you sure you want to overwrite this post for the selected languages? The existing cache for the selected languages ​​will be destroyed and retranslated from scratch.')) {
-                                form.submit();
+                                triggerRealSubmit(form);
                             }
                         } else {
-                            form.submit();
+                            triggerRealSubmit(form);
                         }
                     })
                     .catch(err => {
                         // Fallback on network error
-                        form.submit();
+                        triggerRealSubmit(form);
                     });
                 });
+
+                // Helper function to inject the submit button's name into the payload
+                function triggerRealSubmit(targetForm) {
+                    var hiddenTrigger = document.createElement('input');
+                    hiddenTrigger.type = 'hidden';
+                    hiddenTrigger.name = 'freedomtranslate_direct_push';
+                    hiddenTrigger.value = '1';
+                    targetForm.appendChild(hiddenTrigger);
+                    targetForm.submit();
+                }
             });
             </script>
 
@@ -2153,12 +2245,16 @@ document.addEventListener("DOMContentLoaded", function() {
     var ajaxUrl = "<?php echo admin_url('admin-ajax.php'); ?>";
 
     document.body.addEventListener('click', function(e) {
-        if (e.target.classList.contains('ft-ajax-start') || e.target.classList.contains('ft-ajax-cancel')) {
+        if (e.target.classList.contains('ft-ajax-start') || e.target.classList.contains('ft-ajax-cancel') || e.target.classList.contains('ft-ajax-pause')) {
             e.preventDefault();
             var btn = e.target;
-            var action = btn.classList.contains('ft-ajax-start') ? 'ft_queue_start' : 'ft_queue_cancel';
+            
+            var action = '';
+            if (btn.classList.contains('ft-ajax-start')) action = 'ft_queue_start';
+            else if (btn.classList.contains('ft-ajax-cancel')) action = 'ft_queue_cancel';
+            else if (btn.classList.contains('ft-ajax-pause')) action = 'ft_queue_pause';
 
-            if (action === 'ft_queue_cancel' && !confirm('Sei sicuro di voler cancellare questa traduzione?')) return;
+            if (action === 'ft_queue_cancel' && !confirm('Sei sicuro di voler cancellare questa traduzione? I dati verranno distrutti.')) return;
 
             btn.disabled = true;
             btn.textContent = '...';
@@ -2172,14 +2268,16 @@ document.addEventListener("DOMContentLoaded", function() {
             fetch(ajaxUrl, { method: 'POST', body: formData })
             .then(res => res.json())
             .then(data => {
-                if (action === 'ft_queue_start' && data.success) btn.remove();
+                if ((action === 'ft_queue_start' || action === 'ft_queue_pause') && data.success) {
+                    btn.style.display = 'none';
+                }
             });
         }
     });
 
     var hasTableOnLoad = document.querySelector('.wp-list-table') !== null;
 
-    // Loop della progress bar
+    // Loop progress bar
     setInterval(function() {
         if (!hasTableOnLoad) return; 
 
@@ -2225,7 +2323,7 @@ document.addEventListener("DOMContentLoaded", function() {
                         var safe_id = wrap.id.replace('ft_status_wrap_', '');
 
                         if (!data[safe_id]) {
-                            // Smooth fade out if job is completed/removed
+                            // Smooth fade out if job is completed/removed from queue
                             var row = wrap.closest('tr');
                             if (row && row.style.opacity !== '0.2') {
                                 row.style.transition = 'opacity 0.6s ease';
@@ -2237,34 +2335,62 @@ document.addEventListener("DOMContentLoaded", function() {
                         
                         var job = data[safe_id];
                         
-                        // --- SOFT FREEZE DETECTION (SNAIL MODE) ---
+                        // --- SOFT FREEZE DETECTION (SNAIL MODE - 5 MINUTES) ---
                         var isSlow = false;
                         if (job.s === 'processing') {
                             if (!window.ftProgressTracker[safe_id]) {
                                 window.ftProgressTracker[safe_id] = { p: job.p, time: nowTime };
                             } else {
                                 if (window.ftProgressTracker[safe_id].p !== job.p) {
-                                    // Chunk progressed, reset timer
                                     window.ftProgressTracker[safe_id].p = job.p;
                                     window.ftProgressTracker[safe_id].time = nowTime;
-                                } else if ((nowTime - window.ftProgressTracker[safe_id].time) > 120000) {
-                                    // 2 minutes without progress = slow AI processing
+                                } else if ((nowTime - window.ftProgressTracker[safe_id].time) > 300000) {
                                     isSlow = true;
                                 }
                             }
                         } else {
-                            // Clear tracker if the job is no longer processing
                             if (window.ftProgressTracker[safe_id]) delete window.ftProgressTracker[safe_id];
                         }
 
-                        // Update status badge
+                        // 1. Update status badge colors
                         var badge = document.getElementById('ft_status_badge_' + safe_id);
                         if (badge) {
                             badge.textContent = job.s.toUpperCase();
-                            badge.style.background = (job.s === 'pending') ? '#f0b849' : ((job.s === 'processing') ? '#2271b1' : '#72777c');
+                            if (job.s === 'pending') badge.style.background = '#f0b849';
+                            else if (job.s === 'processing') badge.style.background = '#2271b1';
+                            else if (job.s === 'timeout') badge.style.background = '#d63638';
+                            else if (job.s === 'paused') badge.style.background = '#8e44ad'; // Purple for Paused
+                            else badge.style.background = '#72777c';
                         }
                         
-                        // Update progress bar
+                        // 2. DYNAMIC BUTTON LOGIC (Show/Hide Start, Pause, Cancel)
+                        var rowNode = wrap.closest('tr');
+                        if (rowNode) {
+                            var actionBtn = rowNode.querySelector('.ft-ajax-start');
+                            var pauseBtn = rowNode.querySelector('.ft-ajax-pause');
+                            
+                            if (actionBtn) {
+                                if (job.s === 'processing') {
+                                    actionBtn.style.display = 'none';
+                                } else if (job.s === 'timeout' || job.s === 'pending' || job.s === 'paused') {
+                                    actionBtn.style.display = 'inline-block';
+                                    actionBtn.textContent = (job.s === 'timeout' || job.s === 'paused') ? 'Resume Job' : 'Start Now';
+                                    actionBtn.disabled = false;
+                                }
+                            }
+                            if (pauseBtn) {
+                                // Only show pause if the job is active or waiting in queue
+                                if (job.s === 'processing' || job.s === 'pending') {
+                                    pauseBtn.style.display = 'inline-block';
+                                    pauseBtn.textContent = 'Pause';
+                                    pauseBtn.disabled = false;
+                                } else {
+                                    pauseBtn.style.display = 'none';
+                                }
+                            }
+                        }
+                        
+                        // 3. Update progress bar fill and text labels
                         var barFill = document.getElementById('ft_bar_fill_' + safe_id);
                         var barText = document.getElementById('ft_bar_text_' + safe_id);
                         
@@ -2272,25 +2398,34 @@ document.addEventListener("DOMContentLoaded", function() {
                             var visual_width = 5;
                             var label = 'Chunk: ' + job.p + ' / ? (Waiting...)';
                             
-                            // Apply visual changes for slow jobs
-                            if (isSlow) {
-                                barFill.style.background = '#f39c12'; // Orange/Yellow
+                            if (job.s === 'timeout') {
+                                barFill.style.background = '#d63638'; // Red
+                                barFill.style.width = '100%';
+                                barText.textContent = 'API TIMEOUT ❌ (Needs Restart)';
+                                barText.style.color = '#fff';
+                            } else if (job.s === 'paused') {
+                                barFill.style.background = '#8e44ad'; // Purple
+                                barFill.style.width = (job.t > 0) ? Math.max(5, Math.round((job.p / job.t) * 100)) + '%' : '100%';
+                                barText.textContent = 'PAUSED ⏸️ (Chunk ' + job.p + '/' + job.t + ')';
+                                barText.style.color = '#fff';
                             } else {
-                                barFill.style.background = '#27ae60'; // Standard Green
+                                // Default Green or Yellow (Snail)
+                                if (isSlow) barFill.style.background = '#f39c12';
+                                else barFill.style.background = '#27ae60';
+                                
+                                if (job.t > 0) {
+                                    var percent = Math.round((job.p / job.t) * 100);
+                                    visual_width = Math.max(5, percent);
+                                    label = 'Chunk: ' + job.p + ' / ' + job.t + ' (' + percent + '%)';
+                                    if (isSlow) label += ' 🐌 (Slow AI)';
+                                } else if (isSlow) {
+                                    label += ' 🐌 (Slow AI)';
+                                }
+                                
+                                barFill.style.width = visual_width + '%';
+                                barText.textContent = label;
+                                barText.style.color = (visual_width > 50 || isSlow) ? '#fff' : '#000';
                             }
-                            
-                            if (job.t > 0) {
-                                var percent = Math.round((job.p / job.t) * 100);
-                                visual_width = Math.max(5, percent);
-                                label = 'Chunk: ' + job.p + ' / ' + job.t + ' (' + percent + '%)';
-                                if (isSlow) label += ' 🐌 (Slow AI)';
-                            } else if (isSlow) {
-                                label += ' 🐌 (Slow AI)';
-                            }
-                            
-                            barFill.style.width = visual_width + '%';
-                            barText.textContent = label;
-                            barText.style.color = (visual_width > 50 || isSlow) ? '#fff' : '#000';
                         }
                     });
                 } catch(e) {}
@@ -2533,7 +2668,7 @@ add_action('wp_ajax_ft_queue_monitor_data', function() {
     $table = $wpdb->prefix . 'freedomtranslate_cache';
     
     // Fetch active jobs from the custom database table
-    $db_jobs = $wpdb->get_results("SELECT hash_key, post_id, target_lang, status, progress, total_chunks FROM $table WHERE status IN ('pending', 'processing')");
+    $db_jobs = $wpdb->get_results("SELECT hash_key, post_id, target_lang, status, progress, total_chunks FROM $table WHERE status IN ('pending', 'processing', 'timeout', 'paused')");
     $unified = [];
     
     foreach ($db_jobs as $job) {
@@ -2599,13 +2734,54 @@ add_action('wp_ajax_ft_queue_start', function() {
 
     global $wpdb;
     $table = $wpdb->prefix . 'freedomtranslate_cache';
-    $job = $wpdb->get_row($wpdb->prepare("SELECT hash_key FROM $table WHERE post_id = %d AND target_lang = %s AND status = 'pending' LIMIT 1", $p_id, $lang));
+
+    $job = $wpdb->get_row($wpdb->prepare("SELECT hash_key FROM $table WHERE post_id = %d AND target_lang = %s AND status IN ('pending', 'timeout', 'paused') LIMIT 1", $p_id, $lang));
     
     if ($job) {
         $wpdb->update($table, ['status' => 'processing'], ['hash_key' => $job->hash_key]);
         $site_lang = substr(get_locale(), 0, 2);
         $args = [$job->hash_key, $site_lang, $lang, $p_id, uniqid('', true)];
         wp_schedule_single_event(time(), 'freedomtranslate_async_translate', $args);
+    }
+    wp_send_json_success();
+});
+
+add_action('wp_ajax_ft_queue_pause', function() {
+    check_ajax_referer('ft_queue_action', 'nonce');
+    $p_id_raw = $_POST['post_id'];
+    $lang = sanitize_text_field($_POST['lang']);
+    $is_string = (strpos($p_id_raw, 'String: ') === 0);
+    $p_id = $is_string ? sanitize_text_field($p_id_raw) : intval($p_id_raw);
+
+    global $wpdb;
+    $table = $wpdb->prefix . 'freedomtranslate_cache';
+
+    if (!$is_string) {
+        $hashes = $wpdb->get_col($wpdb->prepare("SELECT hash_key FROM $table WHERE post_id = %d AND target_lang = %s AND status IN ('pending', 'processing')", $p_id, $lang));
+        if (!empty($hashes)) {
+            foreach($hashes as $h) {
+                // Send stop signal to the active worker
+                set_transient('ft_pause_' . $h, '1', 600); 
+                $wpdb->update($table, ['status' => 'paused'], ['hash_key' => $h]);
+            }
+        }
+    }
+
+    // Remove from scheduled cron so it doesn't auto-restart
+    $crons = _get_cron_array();
+    if (is_array($crons)) {
+        $changed = false;
+        foreach ($crons as $timestamp => $cron_hooks) {
+            if (isset($cron_hooks['freedomtranslate_async_translate'])) {
+                foreach ($cron_hooks['freedomtranslate_async_translate'] as $sig => $event) {
+                    if (isset($event['args'][3]) && $event['args'][3] == $p_id && isset($event['args'][2]) && $event['args'][2] === $lang) {
+                        unset($crons[$timestamp]['freedomtranslate_async_translate'][$sig]);
+                        $changed = true;
+                    }
+                }
+            }
+        }
+        if ($changed) update_option('cron', $crons);
     }
     wp_send_json_success();
 });
