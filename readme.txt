@@ -4,7 +4,7 @@ Tags: translate, multilingual, libretranslate, localization, language
 Requires at least: 5.0
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.0.0
+Stable tag: 2.0.1
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -55,6 +55,9 @@ The original untranslated text will be shown.
 3. Language dropdown from shortcode `[freedomtranslate_selector]`
 
 == Changelog ==
+
+= 2.0.1 =
+Update version to 2.0.1 and improve scheduling logic
 
 = 2.0.0 =
 Bump version to 2.0.0 improved functionalities and added new features for the translation queue
