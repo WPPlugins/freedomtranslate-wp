@@ -4,7 +4,7 @@ Tags: translate, multilingual, libretranslate, localization, language
 Requires at least: 5.0
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.0.3
+Stable tag: 2.0.4
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -56,8 +56,8 @@ The original untranslated text will be shown.
 
 == Changelog ==
 
-= 2.0.3 =
-Bump version to 2.0.3 and added the manual transation in the edit post metabox
+= 2.0.4 =
+Bump version to 2.0.4 and added the manual transation in the edit post metabox
 
 = 2.0.2 =
 Bump version to 2.0.2 and enhance meta box Handling
