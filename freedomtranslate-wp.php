@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate on-the-fly with AI or remote URL with API + custom database cache, and static strings manager.
-Version: 2.0.4
+Version: 2.0.5
 Author: thefreedom
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
@@ -2934,7 +2934,10 @@ add_action('add_meta_boxes', function() {
             'freedomtranslate_manual_editor_html',
             $type,
             'normal', // Render below the main editor
-            'high'
+            'high',
+            array(
+                '__block_editor_compatible_meta_box' => true
+            )
         );
     }
 });
@@ -3193,7 +3196,10 @@ add_action('add_meta_boxes', function() {
             'freedomtranslate_exclude_metabox_html',
             $type,
             'side',
-            'default'
+            'default',
+            array(
+                '__block_editor_compatible_meta_box' => true
+            )
         );
     }
 });
@@ -3201,6 +3207,7 @@ add_action('add_meta_boxes', function() {
 function freedomtranslate_exclude_metabox_html($post) {
     $exclude_val = get_post_meta($post->ID, '_freedomtranslate_exclude', true);
     $inject_val  = get_post_meta($post->ID, '_freedomtranslate_inject_selector', true);
+    
     wp_nonce_field('ft_meta_save', 'ft_meta_nonce');
     ?>
     <p>
@@ -3217,6 +3224,5 @@ function freedomtranslate_exclude_metabox_html($post) {
             <strong>Show language selector</strong>
         </label>
     </p>
-    <p class="description">Show the language selector at the top of this post/page.</p>
     <?php
 }
