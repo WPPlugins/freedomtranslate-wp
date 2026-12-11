@@ -2,9 +2,9 @@
 Contributors: thefreedom
 Tags: translate, multilingual, libretranslate, localization, language
 Requires at least: 5.0
-Tested up to: 7.0
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.0.6
+Stable tag: 2.4.5
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -41,20 +41,110 @@ No need for external APIs or translation keys — 100% self-hosted.
 * Cache can be cleared from settings
 
 == Frequently Asked Questions ==
+= Can i setup permalinks? =
+Yes! You can activate or deactivate permalinks (for example example.com/blog/it/hello-world) in the admin panel of the plugin
+
+= Can i use Google API translator? =
+Yes! You can also use your Google Translator API to translate in a professional way without AI inference or consuming local resources
+
+= Can I use Ollama installed in local or via API? =
+Yes! You can use your own installation of ollama with an ai model to translate text; system prompt are already set. You can also use a custom python script or a remote API.
 
 = Can I use a remote LibreTranslate server? =  
-Yes! You can change the API URL and port in the plugin settings.
+Yes! You can change the API URL and port in the plugin settings to use a local or remote server. Remember that the libretranslate server reuire an API key
 
-= What happens if LibreTranslate is not reachable? =  
+= What happens if LibreTranslate or AI is not reachable? =  
 The original untranslated text will be shown.
 
 == Screenshots ==
 
-1. Admin panel to select languages and excluded words
-2. Frontend content automatically translated
-3. Language dropdown from shortcode `[freedomtranslate_selector]`
+1. Admin panel to select various settings
+2. Admin panel to select languages and excluded words
+3. Admin panel queue monitor (when you start translation here will be show the progress)
+4. Admin panel direct translation (to start the post translation manually with the link)
 
 == Changelog ==
+
+= 2.4.5 =
+Bump version to 2.4.5 and update language Handling
+
+= 2.4.4 =
+Update plugin version to 2.4.4 and fixed gutemberg blocks
+
+= 2.4.3 =
+Update plugin version to 2.4.3 and refactor URL Handling
+
+= 2.4.1 =
+Added add OpenAI/MLX-LM engine
+
+= 2.4.0 =
+Added role-based credits system, author language limits, and remove on-visit translation (v2.4.0)
+
+= 2.3.2 =
+Performance fix and version bump
+
+= 2.3.1 =
+Performance and security fix and version bump
+
+= 2.3.0 =
+Enhance API translation with retry logic and version bump
+
+= 2.2.9 =
+Enhance formatting space protection and update version
+
+= 2.2.7 =
+Bump version to 2.2.7 and add AI label options
+
+= 2.2.6 =
+Updated version to 2.2.6 and enhance cron Handling
+
+= 2.2.4 =
+Updated version number and enhanced shortcode and Gutenberg block protection in translation process.
+
+= 2.2.3 =
+Updated version to 2.2.3 and enhanced regex for Gutenberg block protection.
+
+= 2.2.2 =
+Updated version number and added functions to protect and restore Gutenberg block comments during translation.
+
+= 2.2.1 =
+Updated version number to 2.2.1 and refined prompt strings for translation functionality.
+
+= 2.2.0 =
+Updated version number to 2.2.0 and made several improvements to the Ollama API integration, including re-declaring source and target variables for better prompt handling and ensuring JSON payload is correctly formatted.
+
+= 2.1.9 =
+Bump version to 2.1.9 and updated ollama API url handling
+
+= 2.1.8 =
+Bump version to 2.1.8 and update filters
+
+= 2.1.6 =
+Updated version to 2.1.6 and added checkbox columns and bulk actions for table
+
+= 2.1.5 =
+Updated version to 2.1.5 and enhanced language management UI.
+
+= 2.1.4 =
+Bump version to 2.1.4 and enhance URL handling
+
+= 2.1.3 =
+Bump version to 2.1.3 fixed the rpogress bar in the queue monitor tab
+
+= 2.1.2 =
+Bump version to 2.1.2 added the new ollama option to talk directly with ollama
+
+= 2.1.1 =
+Bump version to 2.1.1 added num_predict with a formula to stop model allucinations for ollama
+
+= 2.1.0 =
+Bump version to 2.1.0 improved the panic button feature
+
+= 2.0.9 =
+Bump version to 2.0.9 improved the queue system
+
+= 2.0.8 =
+Bump version to 2.0.8 added what to translate in the queue table
 
 = 2.0.6 =
 Bump version to 2.0.6 fixed bugs and improved features
